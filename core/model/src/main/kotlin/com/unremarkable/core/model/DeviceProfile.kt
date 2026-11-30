@@ -21,7 +21,7 @@ enum class DeviceProfile(
     ),
     PAPER_PRO_MOVE(
         id = "rmpro_move",
-        displayName = "reMarkable Paper Pro (Move / Landscape)",
+        displayName = "reMarkable Paper Pro (landscape)",
         width = 1620,
         height = 2160,
         ppi = 229,
