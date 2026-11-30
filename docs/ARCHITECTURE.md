@@ -28,7 +28,7 @@ How Un-remarkable for Android is put together. For features and build steps, see
 |---|---|
 | `core/model` | `DocumentItem`, `DocumentMetadata` (parses `.metadata`/`.content`), index `Entry`, `DeviceProfile`, the `SyncRepository` interface |
 | `core/cloud` | `AuthManager` (pairing, token refresh), `RMCloudClient` (HTTP with 401 refresh and 429/5xx backoff), `SyncEngine`, `IndexParser`, `FileBlobStore` |
-| `core/render` | `RmBinaryParser` for `.rm` v3/v5/v6, scene model, `RmColor` (OKLCH inversion), `RmSvgRenderer` |
+| `core/render` | `RmBinaryParser` for `.rm` v3/v5/v6, scene model, `RmColor` (light and dark pen palettes), `RmSvgRenderer` |
 | `core/converter` | Spread detection and splitting, 5 quality stops, PDF writer |
 | `app` | `MainActivity` (wires everything, runs sync), screens and dialogs, `PdfDocumentRenderer`, `RmPageCanvasRenderer`, `AndroidDocumentOptimizer`, storage (`PersistentDocumentRepository`, `AnnotationStore`, `AppSettings`, `AndroidTokenStorage`) |
 
@@ -66,12 +66,12 @@ The local root hash only moves forward if we were already in sync, so changes ma
 
 - **Notebooks:** `RmBinaryParser` reads tagged v6 blocks (layers, strokes, points with pressure and tilt, typed text). It also reads the older v3/v5 formats. `RmPageCanvasRenderer` draws the strokes with Android `Canvas`/`Path`, simulating each pen type.
 - **PDFs:** Android `PdfRenderer` draws the pages, and any `.rm` annotation layer is drawn on top.
-- **Dark mode:** each colour is converted to OKLCH, its lightness is inverted (`L' = 1 − L`), and the result is mapped back into the sRGB range. Black ink becomes light ink on dark paper, while hues and highlighters stay recognisable.
+- **Dark mode:** notebook ink uses a hand-tuned dark palette (`RmColor.DARK_PALETTE`), so black ink becomes light ink and coloured pens and highlighters keep their hue. Explicit RGBA colours that are near-black or near-white are swapped. PDF pages are inverted with a `ColorMatrix`, unless the page is detected as artwork, and the user can override this per document.
 
 ## Converter
 
 - Inputs: PDF, CBZ/zip of images, single images.
-- Device targets: Paper Pro 2160×1620, Paper Pro Move 1620×2160, RM2 and RM1 1872×1404.
+- Device targets: Paper Pro 2160×1620, Paper Pro landscape (the `rmpro_move` id; not the Paper Pro Move device), RM2 and RM1 1872×1404.
 - Quality stops: Smallest (1200×1600, q65), Compact (1440×1920, q72), Balanced (1620×2160, q82, recommended), Sharp (1920×2560, q88), Best (2250×3000, q92).
 - A page wider than 1.15× its height counts as a two-page spread. It's split into two portrait pages, right half first in manga mode.
 - The output PDF is added to the library as a local-only document and uploaded on the next sync.
