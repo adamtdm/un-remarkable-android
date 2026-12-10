@@ -11,10 +11,10 @@ import android.net.Uri
 import com.unremarkable.core.converter.ConversionProgress
 import com.unremarkable.core.converter.ConverterConfig
 import com.unremarkable.core.converter.PdfImageWriter
-import com.unremarkable.core.converter.PdfPageImage
 import com.unremarkable.core.converter.QualityProfiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -61,70 +61,128 @@ object AndroidDocumentOptimizer {
         config: ConverterConfig,
         onProgress: (ConversionProgress) -> Unit = {}
     ): OptimizedResult = withContext(Dispatchers.Default) {
+        val tempRoot = inputFile.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+        val outputPdf = File(tempRoot, "optimized_${System.nanoTime()}.pdf")
+        try {
+            val pageCount = optimizeFileToFile(inputFile, fileName, config, outputPdf, onProgress)
+            OptimizedResult(
+                pdfBytes = outputPdf.readBytes(),
+                pageCount = pageCount
+            )
+        } finally {
+            outputPdf.delete()
+        }
+    }
+
+    suspend fun optimizeUriToFile(
+        context: Context,
+        uri: Uri,
+        fileName: String,
+        config: ConverterConfig,
+        outputPdfFile: File,
+        onProgress: (ConversionProgress) -> Unit = {}
+    ): Int = withContext(Dispatchers.Default) {
+        val tmpDir = File(context.cacheDir, "optimizer_tmp").apply { mkdirs() }
+        val ext = fileName.substringAfterLast('.', "cbz").lowercase(Locale.US)
+        val tempInput = File(tmpDir, "input_${System.currentTimeMillis()}.$ext")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempInput).use { output -> input.copyTo(output) }
+            } ?: throw IllegalArgumentException("Unable to read selected file")
+
+            optimizeFileToFile(tempInput, fileName, config, outputPdfFile, onProgress)
+        } finally {
+            tempInput.delete()
+        }
+    }
+
+    suspend fun optimizeFileToFile(
+        inputFile: File,
+        fileName: String,
+        config: ConverterConfig,
+        outputPdfFile: File,
+        onProgress: (ConversionProgress) -> Unit = {}
+    ): Int = withContext(Dispatchers.Default) {
         val quality = QualityProfiles.getProfile(config.qualityStop)
         val maxW = quality.maxWidth.coerceAtMost(config.targetProfile.width)
         val maxH = quality.maxHeight.coerceAtMost(config.targetProfile.height)
         val jpegQualityInt = (quality.jpegQuality * 100f).toInt().coerceIn(30, 96)
 
         val lower = fileName.lowercase(Locale.US)
-        val pages = mutableListOf<PdfPageImage>()
+        val parentDir = outputPdfFile.parentFile ?: inputFile.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+        val jpegWorkDir = File(parentDir, "opt_jpegs_${System.nanoTime()}").apply { mkdirs() }
+        val jpegFiles = mutableListOf<Pair<File, Pair<Int, Int>>>()
 
-        if (lower.endsWith(".pdf") || isPdfHeader(inputFile)) {
-            val renderer = PdfDocumentRenderer.open(inputFile)
-                ?: throw IllegalArgumentException("Could not open PDF document")
-            renderer.use { pdf ->
-                val total = pdf.pageCount.coerceAtLeast(1)
-                for (i in 0 until total) {
-                    onProgress(ConversionProgress(i + 1, total, "Optimizing page ${i + 1} of $total..."))
-                    // Render high enough to split landscape spreads cleanly
-                    val renderW = if (config.splitSpreads) maxW * 2 else maxW
-                    val bmp = pdf.renderPage(i, renderW, maxH)
-                    appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, pages)
-                    bmp.recycle()
-                }
-            }
-        } else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")) {
-            onProgress(ConversionProgress(1, 1, "Optimizing image..."))
-            val bmp = decodeSampledBitmap(inputFile.readBytes(), maxW * 2, maxH * 2)
-                ?: throw IllegalArgumentException("Unsupported image format")
-            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, pages)
-            bmp.recycle()
-        } else {
-            // CBZ / ZIP comic archive
-            val imageExts = setOf("jpg", "jpeg", "png", "webp", "bmp")
-            ZipFile(inputFile).use { zip ->
-                val entries = zip.entries().asSequence()
-                    .filter { e ->
-                        !e.isDirectory &&
-                            !e.name.contains("__MACOSX") &&
-                            e.name.substringAfterLast('.', "").lowercase(Locale.US) in imageExts
+        try {
+            if (lower.endsWith(".pdf") || isPdfHeader(inputFile)) {
+                val renderer = PdfDocumentRenderer.open(inputFile)
+                    ?: throw IllegalArgumentException("Could not open PDF document")
+                renderer.use { pdf ->
+                    val total = pdf.pageCount.coerceAtLeast(1)
+                    for (i in 0 until total) {
+                        onProgress(ConversionProgress(i + 1, total, "Optimizing page ${i + 1} of $total..."))
+                        // Render high enough to split landscape spreads cleanly
+                        val renderW = if (config.splitSpreads) maxW * 2 else maxW
+                        val bmp = pdf.renderPage(i, renderW, maxH)
+                        try {
+                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, jpegWorkDir, jpegFiles)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
                     }
-                    .sortedWith { a, b -> naturalCompare(a.name, b.name) }
-                    .toList()
-
-                if (entries.isEmpty()) {
-                    throw IllegalArgumentException("No supported comic pages found in archive")
                 }
+            } else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")) {
+                onProgress(ConversionProgress(1, 1, "Optimizing image..."))
+                val bmp = decodeSampledBitmapFile(inputFile, maxW * 2, maxH * 2)
+                    ?: throw IllegalArgumentException("Unsupported image format")
+                try {
+                    appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, jpegWorkDir, jpegFiles)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            } else {
+                // CBZ / ZIP comic archive
+                val imageExts = setOf("jpg", "jpeg", "png", "webp", "bmp")
+                ZipFile(inputFile).use { zip ->
+                    val entries = zip.entries().asSequence()
+                        .filter { e ->
+                            !e.isDirectory &&
+                                !e.name.contains("__MACOSX") &&
+                                e.name.substringAfterLast('.', "").lowercase(Locale.US) in imageExts
+                        }
+                        .sortedWith { a, b -> naturalCompare(a.name, b.name) }
+                        .toList()
 
-                val total = entries.size
-                for ((idx, entry) in entries.withIndex()) {
-                    onProgress(ConversionProgress(idx + 1, total, "Optimizing page ${idx + 1} of $total..."))
-                    val raw = zip.getInputStream(entry).use { it.readBytes() }
-                    val bmp = decodeSampledBitmap(raw, maxW * 2, maxH * 2) ?: continue
-                    appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, pages)
-                    bmp.recycle()
+                    if (entries.isEmpty()) {
+                        throw IllegalArgumentException("No supported comic pages found in archive")
+                    }
+
+                    val total = entries.size
+                    for ((idx, entry) in entries.withIndex()) {
+                        onProgress(ConversionProgress(idx + 1, total, "Optimizing page ${idx + 1} of $total..."))
+                        val raw = zip.getInputStream(entry).use { it.readBytes() }
+                        val bmp = decodeSampledBitmap(raw, maxW * 2, maxH * 2) ?: continue
+                        try {
+                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, jpegWorkDir, jpegFiles)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    }
                 }
             }
-        }
 
-        if (pages.isEmpty()) {
-            throw IllegalStateException("Conversion produced zero pages")
-        }
+            if (jpegFiles.isEmpty()) {
+                throw IllegalStateException("Conversion produced zero pages")
+            }
 
-        OptimizedResult(
-            pdfBytes = PdfImageWriter.toByteArray(pages),
-            pageCount = pages.size
-        )
+            PdfImageWriter.writePdfToFile(jpegFiles, outputPdfFile)
+            jpegFiles.size
+        } finally {
+            for ((file, _) in jpegFiles) {
+                file.delete()
+            }
+            jpegWorkDir.deleteRecursively()
+        }
     }
 
     private fun appendProcessedBitmap(
@@ -133,43 +191,72 @@ object AndroidDocumentOptimizer {
         maxW: Int,
         maxH: Int,
         jpegQuality: Int,
-        out: MutableList<PdfPageImage>
+        workDir: File,
+        out: MutableList<Pair<File, Pair<Int, Int>>>
     ) {
         if (config.splitSpreads && source.width > source.height * 1.15f) {
             val halfW = source.width / 2
             val left = Bitmap.createBitmap(source, 0, 0, halfW, source.height)
             val right = Bitmap.createBitmap(source, halfW, 0, source.width - halfW, source.height)
             val ordered = if (config.mangaOrder) listOf(right, left) else listOf(left, right)
-            for (half in ordered) {
-                out.add(scaleAndCompress(half, maxW, maxH, jpegQuality))
-                if (half !== source) half.recycle()
+            try {
+                for (half in ordered) {
+                    out.add(scaleAndCompressToFile(half, maxW, maxH, jpegQuality, workDir, out.size))
+                }
+            } finally {
+                if (left !== source && !left.isRecycled) left.recycle()
+                if (right !== source && !right.isRecycled) right.recycle()
             }
         } else {
-            out.add(scaleAndCompress(source, maxW, maxH, jpegQuality))
+            out.add(scaleAndCompressToFile(source, maxW, maxH, jpegQuality, workDir, out.size))
         }
     }
 
-    private fun scaleAndCompress(src: Bitmap, maxW: Int, maxH: Int, jpegQuality: Int): PdfPageImage {
+    private fun scaleAndCompressToFile(
+        src: Bitmap,
+        maxW: Int,
+        maxH: Int,
+        jpegQuality: Int,
+        workDir: File,
+        pageIdx: Int
+    ): Pair<File, Pair<Int, Int>> {
         val scale = minOf(maxW.toFloat() / src.width, maxH.toFloat() / src.height, 1.0f)
         val dstW = (src.width * scale).toInt().coerceAtLeast(1)
         val dstH = (src.height * scale).toInt().coerceAtLeast(1)
 
         // Composite onto white RGB canvas so transparent PNGs never turn black in JPEG
         val target = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.RGB_565)
-        val canvas = Canvas(target)
-        canvas.drawColor(Color.WHITE)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        canvas.drawBitmap(
-            src,
-            null,
-            android.graphics.Rect(0, 0, dstW, dstH),
-            paint
-        )
+        val outFile = File(workDir, "page_$pageIdx.jpg")
+        try {
+            val canvas = Canvas(target)
+            canvas.drawColor(Color.WHITE)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(
+                src,
+                null,
+                android.graphics.Rect(0, 0, dstW, dstH),
+                paint
+            )
+            BufferedOutputStream(FileOutputStream(outFile), 16 * 1024).use { bos ->
+                target.compress(Bitmap.CompressFormat.JPEG, jpegQuality, bos)
+            }
+        } finally {
+            if (!target.isRecycled) target.recycle()
+        }
+        return outFile to (dstW to dstH)
+    }
 
-        val baos = ByteArrayOutputStream()
-        target.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
-        target.recycle()
-        return PdfPageImage(baos.toByteArray(), dstW, dstH)
+    private fun decodeSampledBitmapFile(file: File, reqW: Int, reqH: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= reqW && bounds.outHeight / (sample * 2) >= reqH) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
 
     private fun decodeSampledBitmap(bytes: ByteArray, reqW: Int, reqH: Int): Bitmap? {

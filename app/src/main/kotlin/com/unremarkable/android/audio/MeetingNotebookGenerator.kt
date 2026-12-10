@@ -73,8 +73,9 @@ object MeetingNotebookGenerator {
         val transcriptPagesCount = (transcriptLines.size + linesPerPage - 1) / linesPerPage
         val totalPages = 1 + transcriptPagesCount.coerceAtLeast(1)
 
-        // ================= PAGE 1: MEETING OVERVIEW & NOTES WORKSPACE =================
-        val page1Info = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, 1).create()
+        val pdfBytes = try {
+            // ================= PAGE 1: MEETING OVERVIEW & NOTES WORKSPACE =================
+            val page1Info = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, 1).create()
         val page1 = pdfDoc.startPage(page1Info)
         val canvas1 = page1.canvas
         canvas1.drawColor(Color.WHITE)
@@ -243,10 +244,12 @@ object MeetingNotebookGenerator {
         }
 
         // ================= SAVE TO DISK & PERSISTENT REPOSITORY =================
-        val baos = java.io.ByteArrayOutputStream()
-        pdfDoc.writeTo(baos)
-        pdfDoc.close()
-        val pdfBytes = baos.toByteArray()
+            val baos = java.io.ByteArrayOutputStream()
+            pdfDoc.writeTo(baos)
+            baos.toByteArray()
+        } finally {
+            pdfDoc.close()
+        }
         val pdfHash = com.unremarkable.core.cloud.FileBlobStore.sha256(pdfBytes)
         blobStore.putBlob(pdfHash, pdfBytes)
 

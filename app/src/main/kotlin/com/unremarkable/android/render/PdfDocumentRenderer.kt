@@ -6,10 +6,10 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class PdfDocumentRenderer private constructor(
     private val pfd: ParcelFileDescriptor,
@@ -17,17 +17,19 @@ class PdfDocumentRenderer private constructor(
     val sourceFile: File? = null
 ) : AutoCloseable {
 
-    private val renderMutex = Mutex()
+    private val renderLock = ReentrantLock()
     private val thumbnailCache = LruCache<Int, Bitmap>(64)
 
     @Volatile
     private var isClosed = false
 
     val pageCount: Int
-        get() = if (isClosed) 0 else renderer.pageCount
+        get() = renderLock.withLock {
+            if (isClosed) 0 else try { renderer.pageCount } catch (_: Exception) { 0 }
+        }
 
-    suspend fun renderPage(pageIndex: Int, targetWidth: Int = 1404, targetHeight: Int = 1872): Bitmap = withContext(Dispatchers.Default) {
-        renderMutex.withLock {
+    suspend fun renderPage(pageIndex: Int, targetWidth: Int = 1404, targetHeight: Int = 1872): Bitmap = withContext(Dispatchers.IO) {
+        renderLock.withLock {
             if (isClosed) {
                 return@withLock Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).apply {
                     eraseColor(android.graphics.Color.WHITE)
@@ -55,19 +57,19 @@ class PdfDocumentRenderer private constructor(
         }
     }
 
-    suspend fun renderThumbnail(pageIndex: Int, targetWidth: Int = 220, targetHeight: Int = 300): Bitmap? = withContext(Dispatchers.Default) {
+    suspend fun renderThumbnail(pageIndex: Int, targetWidth: Int = 220, targetHeight: Int = 300): Bitmap? = withContext(Dispatchers.IO) {
         if (isClosed) return@withContext null
-        val count = renderer.pageCount
-        if (count <= 0) return@withContext null
-        val safeIndex = pageIndex.coerceIn(0, count - 1)
 
         // Check thumbnail cache first (lock-free)
-        thumbnailCache.get(safeIndex)?.let { cached ->
+        thumbnailCache.get(pageIndex)?.let { cached ->
             if (!cached.isRecycled) return@withContext cached
         }
 
-        renderMutex.withLock {
+        renderLock.withLock {
             if (isClosed) return@withLock null
+            val count = renderer.pageCount
+            if (count <= 0) return@withLock null
+            val safeIndex = pageIndex.coerceIn(0, count - 1)
 
             // Double check cache under lock
             thumbnailCache.get(safeIndex)?.let { cached ->
@@ -101,15 +103,17 @@ class PdfDocumentRenderer private constructor(
     }
 
     override fun close() {
-        if (isClosed) return
-        isClosed = true
-        thumbnailCache.evictAll()
-        try {
-            renderer.close()
-        } catch (_: Exception) {}
-        try {
-            pfd.close()
-        } catch (_: Exception) {}
+        renderLock.withLock {
+            if (isClosed) return
+            isClosed = true
+            thumbnailCache.evictAll()
+            try {
+                renderer.close()
+            } catch (_: Exception) {}
+            try {
+                pfd.close()
+            } catch (_: Exception) {}
+        }
     }
 
     companion object {

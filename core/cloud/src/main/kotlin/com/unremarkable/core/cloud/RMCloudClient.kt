@@ -12,6 +12,7 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.File
@@ -133,22 +134,36 @@ class RMCloudClient(
                 throw CloudException.RequestFailed(resp.code, "Failed to download blob $blobHash ($filename)")
             }
             val body = resp.body ?: throw CloudException.RequestFailed(resp.code, "Empty response body")
-            val parent = destinationFile.parentFile
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs()
-            }
-            val tmp = File(parent ?: File("."), "${destinationFile.name}.tmp")
-            body.byteStream().use { input ->
-                tmp.outputStream().use { output ->
-                    input.copyTo(output)
+            val parent = (destinationFile.parentFile ?: File(".")).apply {
+                if (!exists()) {
+                    mkdirs()
                 }
             }
-            if (!tmp.renameTo(destinationFile)) {
-                java.nio.file.Files.move(
-                    tmp.toPath(),
-                    destinationFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                )
+            val tmp = File.createTempFile("dl.", ".tmp", parent)
+            try {
+                body.byteStream().use { input ->
+                    tmp.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                try {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        destinationFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: Exception) {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        destinationFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+            } finally {
+                if (tmp.exists()) {
+                    tmp.delete()
+                }
             }
         }
     }
@@ -215,6 +230,36 @@ class RMCloudClient(
             val body = resp.body?.string().orEmpty()
             val parsed = json.parseToJsonElement(body).jsonObject
             parsed["generation"]?.jsonPrimitive?.longOrNull ?: (generation + 1)
+        }
+    }
+
+    suspend fun uploadDocument(
+        file: File,
+        visibleName: String,
+        contentType: String,
+        parentId: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val metaJson = kotlinx.serialization.json.buildJsonObject {
+            put("file_name", kotlinx.serialization.json.JsonPrimitive(visibleName))
+            put("parent", kotlinx.serialization.json.JsonPrimitive(parentId))
+        }.toString()
+        val metaB64 = Base64.getEncoder().encodeToString(metaJson.toByteArray(Charsets.UTF_8))
+
+        val req = Request.Builder()
+            .url("$syncHost/doc/v2/files")
+            .header("rm-source", "WebLibrary")
+            .header("rm-meta", metaB64)
+            .header("Content-Type", contentType)
+            .post(file.asRequestBody(contentType.toMediaType()))
+
+        executeRequest(req).use { resp ->
+            if (resp.code !in 200..201) {
+                throw CloudException.RequestFailed(
+                    resp.code,
+                    "Failed to upload document $visibleName: ${resp.body?.string()}"
+                )
+            }
+            true
         }
     }
 

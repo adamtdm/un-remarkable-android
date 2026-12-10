@@ -7,7 +7,6 @@ import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.Rect
-import android.os.Environment
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -56,14 +55,13 @@ fun SleepScreenStudioDialog(
     var selectedDevice by remember { mutableStateOf(RmDeviceModel.PAPER_PRO) }
     var ownerName by remember { mutableStateOf("") }
     var ownerContact by remember { mutableStateOf("") }
-    var isHighContrast by remember { mutableStateOf(true) }
     var isInverted by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
 
     // Live preview bitmap generated in background
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(selectedDevice, ownerName, ownerContact, isHighContrast, isInverted, sourceBitmap) {
+    LaunchedEffect(selectedDevice, ownerName, ownerContact, isInverted, sourceBitmap) {
         withContext(Dispatchers.Default) {
             val previewW = 320
             val previewH = (previewW * (selectedDevice.height.toFloat() / selectedDevice.width.toFloat())).toInt()
@@ -236,15 +234,21 @@ fun SleepScreenStudioDialog(
                         coroutineScope.launch {
                             isGenerating = true
                             try {
-                                val fullBmp = generateFullResolutionSplash(
-                                    device = selectedDevice,
-                                    source = sourceBitmap,
-                                    title = documentTitle,
-                                    name = ownerName,
-                                    contact = ownerContact,
-                                    inverted = isInverted
-                                )
-                                val outputFile = saveSplashToFile(context, fullBmp)
+                                val outputFile = withContext(Dispatchers.IO) {
+                                    val fullBmp = generateFullResolutionSplash(
+                                        device = selectedDevice,
+                                        source = sourceBitmap,
+                                        title = documentTitle,
+                                        name = ownerName,
+                                        contact = ownerContact,
+                                        inverted = isInverted
+                                    )
+                                    try {
+                                        saveSplashToFile(context, fullBmp)
+                                    } finally {
+                                        if (!fullBmp.isRecycled) fullBmp.recycle()
+                                    }
+                                }
                                 shareExportedSplash(context, outputFile)
                                 Toast.makeText(context, "Exported suspended.png to Downloads!", Toast.LENGTH_SHORT).show()
                             } catch (e: Exception) {

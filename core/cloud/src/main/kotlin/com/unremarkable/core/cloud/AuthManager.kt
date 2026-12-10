@@ -2,6 +2,8 @@ package com.unremarkable.core.cloud
 
 import com.unremarkable.core.model.AuthTokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -21,14 +23,18 @@ class AuthManager(
     private val authHost: String = DEFAULT_AUTH_HOST,
     private val deviceDesc: String = DEFAULT_DEVICE_DESC
 ) {
-    private var tokens: AuthTokens = storage.loadTokens()
-        get() {
-            if (field.deviceId.isBlank()) {
-                field = field.copy(deviceId = UUID.randomUUID().toString())
-                storage.saveTokens(field)
-            }
-            return field
+    private val refreshMutex = Mutex()
+
+    @Volatile
+    private var tokens: AuthTokens = storage.loadTokens().let { loaded ->
+        if (loaded.deviceId.isBlank()) {
+            val updated = loaded.copy(deviceId = UUID.randomUUID().toString())
+            storage.saveTokens(updated)
+            updated
+        } else {
+            loaded
         }
+    }
 
     val currentTokens: AuthTokens
         get() = tokens
@@ -116,9 +122,15 @@ class AuthManager(
     }
 
     suspend fun refreshUserToken(): Result<String> = withContext(Dispatchers.IO) {
+        refreshMutex.withLock {
+            refreshUserTokenLocked()
+        }
+    }
+
+    private fun refreshUserTokenLocked(): Result<String> {
         val deviceToken = tokens.deviceToken
         if (deviceToken.isBlank()) {
-            return@withContext Result.failure(
+            return Result.failure(
                 CloudException.AuthFailed("No device token available. Pair device first.")
             )
         }
@@ -130,17 +142,18 @@ class AuthManager(
             .post("".toRequestBody(null))
             .build()
 
-        try {
+        return try {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string()?.trim().orEmpty()
                 if (!response.isSuccessful || body.isBlank()) {
-                    return@withContext Result.failure(
+                    return Result.failure(
                         CloudException.AuthFailed("User token refresh failed (${response.code}): $body")
                     )
                 }
 
-                tokens = tokens.copy(userToken = body)
-                storage.saveTokens(tokens)
+                val updated = tokens.copy(userToken = body)
+                tokens = updated
+                storage.saveTokens(updated)
                 Result.success(body)
             }
         } catch (e: Exception) {
@@ -149,13 +162,18 @@ class AuthManager(
     }
 
     suspend fun getValidUserToken(): Result<String> {
-        if (!isUserTokenValid()) {
-            val refreshResult = refreshUserToken()
-            if (refreshResult.isFailure) {
-                return refreshResult
+        if (isUserTokenValid()) {
+            return Result.success(tokens.userToken)
+        }
+        return withContext(Dispatchers.IO) {
+            refreshMutex.withLock {
+                if (isUserTokenValid()) {
+                    Result.success(tokens.userToken)
+                } else {
+                    refreshUserTokenLocked()
+                }
             }
         }
-        return Result.success(tokens.userToken)
     }
 
     companion object {

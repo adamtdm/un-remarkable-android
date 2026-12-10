@@ -50,27 +50,6 @@ class RmBinaryParserTest {
         val out = ByteArrayOutputStream()
         out.write("reMarkable .lines file, version=6          ".toByteArray(StandardCharsets.US_ASCII))
 
-        fun varuint(v: Long): ByteArray {
-            val b = ByteArrayOutputStream()
-            var cur = v
-            while (true) {
-                val chunk = (cur and 0x7F).toInt()
-                cur = cur ushr 7
-                if (cur != 0L) b.write(chunk or 0x80) else { b.write(chunk); break }
-            }
-            return b.toByteArray()
-        }
-        fun tag(index: Int, type: Int): ByteArray = varuint(((index shl 4) or type).toLong())
-        fun u32(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
-        fun f32(v: Float): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(v).array()
-        fun f64(v: Double): ByteArray = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(v).array()
-        fun crdtId(index: Int, p1: Int, p2: Long): ByteArray =
-            tag(index, 0xF) + byteArrayOf(p1.toByte()) + varuint(p2)
-        fun subblock(index: Int, payload: ByteArray): ByteArray =
-            tag(index, 0xC) + u32(payload.size) + payload
-        fun mainBlock(type: Int, curVer: Int, payload: ByteArray): ByteArray =
-            u32(payload.size) + byteArrayOf(0, 1, curVer.toByte(), type.toByte()) + payload
-
         // 1. SceneInfo block (0x0D) with paper_size = 1620 x 2160
         val sceneInfoPayload = subblock(5, u32(1620) + u32(2160))
         out.write(mainBlock(0x0D, 1, sceneInfoPayload))
@@ -136,4 +115,125 @@ class RmBinaryParserTest {
         assertEquals(ParagraphStyle.HEADING, page.typedParagraphs[0].style)
         assertEquals("Ship sync fix", page.typedParagraphs[1].text)
     }
+
+    @Test
+    fun `v6 pasted image definitions resolve quads and tombstones across blocks`() {
+        val imageId = ByteArray(16) { (it + 128).toByte() }
+        val definition = imageId + subblock(1, byteArrayOf()) + crdtId(1, 0, 1) +
+            subblock(2, rmString("photo.png"))
+        val page = parseV6(
+            imageItem(10, imageId, y = 2100f),
+            imageItem(11, imageId, y = 6000f),
+            mainBlock(15, 1, sceneItemHeader(11, deletedLength = 1)),
+            imageItem(12, ByteArray(16), y = 9000f),
+            mainBlock(14, 1, definition)
+        )
+
+        val image = page.pastedImages.single()
+        assertEquals("photo.png", image.fileName)
+        assertEquals(-20f, image.x)
+        assertEquals(2100f, image.y)
+        assertEquals(100f, image.width)
+        assertEquals(200f, image.height)
+        assertEquals(Page.DEFAULT_HEIGHT, page.height)
+        assertEquals(2496, page.contentHeight)
+    }
+
+    @Test
+    fun `v6 text highlights retain quote color and reading order and honor tombstones`() {
+        val page = parseV6(
+            glyphItem(10, "Second", 70.0),
+            glyphItem(11, "  First quote  ", 5.0),
+            glyphItem(12, "Removed", 1.0),
+            mainBlock(3, 1, sceneItemHeader(12, deletedLength = 1)),
+            glyphItem(13, "  ", 100.0)
+        )
+
+        assertEquals(listOf("First quote", "Second"), page.textHighlights.map { it.text })
+        val first = page.textHighlights.first()
+        assertEquals(10f, first.x)
+        assertEquals(5f, first.y)
+        assertEquals(Rgba(37, 99, 235, 1f), first.explicitColor)
+        assertEquals(3, page.highlights.size)
+        assertEquals(PenColor.fromValue(9), first.color)
+    }
+
+    @Test
+    fun `oversized and corrupt v6 deleted lengths leave following text readable`() {
+        val root = crdtId(1, 0, 0)
+        val deleted = subblock(0, crdtId(2, 1, 100) + crdtId(3, 0, 0) + crdtId(4, 0, 0) +
+            tag(5, 4) + u32(Int.MAX_VALUE))
+        val corrupt = subblock(0, crdtId(2, 2, 1) + crdtId(3, 0, 0) + crdtId(4, 0, 0) +
+            tag(5, 4) + u32(-1))
+        val visible = subblock(0, crdtId(2, 3, 1) + crdtId(3, 0, 0) + crdtId(4, 0, 0) +
+            tag(5, 4) + u32(0) + subblock(6, rmString("Still readable")))
+        val text = root + subblock(2,
+            subblock(1, subblock(1, varuint(3) + deleted + corrupt + visible)) +
+                subblock(2, subblock(1, varuint(0)))
+        ) + subblock(3, f64(-468.0) + f64(234.0)) + tag(4, 4) + f32(936f)
+
+        val page = assertTimeout(
+            java.time.Duration.ofSeconds(3),
+            org.junit.jupiter.api.function.ThrowingSupplier { parseV6(mainBlock(7, 1, text)) }
+        )
+        assertEquals(listOf("Still readable"), page.typedParagraphs.map { it.text })
+    }
+
+    private fun parseV6(vararg blocks: ByteArray): Page {
+        val bytes = ByteArrayOutputStream().apply {
+            write("reMarkable .lines file, version=6          ".toByteArray(StandardCharsets.US_ASCII))
+            for (block in blocks) write(block)
+        }.toByteArray()
+        return requireNotNull(RmBinaryParser.parse(bytes))
+    }
+
+    private fun sceneItemHeader(id: Long, deletedLength: Int = 0): ByteArray =
+        crdtId(1, 0, 1) + crdtId(2, 1, id) + crdtId(3, 0, 0) + crdtId(4, 0, 0) +
+            tag(5, 4) + u32(deletedLength)
+
+    private fun imageItem(id: Long, imageId: ByteArray, y: Float): ByteArray {
+        val ref = subblock(1, crdtId(1, 0, 1) + subblock(2, imageId))
+        val corners = ByteArrayOutputStream().apply {
+            write(varuint(16))
+            for ((x, cornerY) in listOf(-20f to y, 80f to y, 80f to y + 200f, -20f to y + 200f)) {
+                write(f32(x)); write(f32(cornerY)); write(f32(0f)); write(f32(0f))
+            }
+        }.toByteArray()
+        val placement = byteArrayOf(4) + ref + crdtId(2, 0, 1) + subblock(3, corners)
+        return mainBlock(15, 1, sceneItemHeader(id) + subblock(6, placement))
+    }
+
+    private fun glyphItem(id: Long, text: String, y: Double): ByteArray {
+        val rect = f64(10.0) + f64(y) + f64(20.0) + f64(30.0)
+        val glyph = byteArrayOf(1) + tag(4, 4) + u32(9) + subblock(5, rmString(text)) +
+            subblock(6, varuint(1) + rect) + tag(10, 4) + u32(0xFF2563EB.toInt())
+        return mainBlock(3, 1, sceneItemHeader(id) + subblock(6, glyph))
+    }
+
+    private fun rmString(text: String): ByteArray {
+        val bytes = text.encodeToByteArray()
+        return varuint(bytes.size.toLong()) + byteArrayOf(1) + bytes
+    }
+
+    private fun varuint(v: Long): ByteArray {
+        val b = ByteArrayOutputStream()
+        var cur = v
+        while (true) {
+            val chunk = (cur and 0x7F).toInt()
+            cur = cur ushr 7
+            if (cur != 0L) b.write(chunk or 0x80) else { b.write(chunk); break }
+        }
+        return b.toByteArray()
+    }
+    private fun tag(index: Int, type: Int): ByteArray = varuint(((index shl 4) or type).toLong())
+    private fun u32(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+    private fun f32(v: Float): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(v).array()
+    private fun f64(v: Double): ByteArray = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(v).array()
+    private fun crdtId(index: Int, p1: Int, p2: Long): ByteArray =
+        tag(index, 0xF) + byteArrayOf(p1.toByte()) + varuint(p2)
+    private fun subblock(index: Int, payload: ByteArray): ByteArray =
+        tag(index, 0xC) + u32(payload.size) + payload
+    private fun mainBlock(type: Int, curVer: Int, payload: ByteArray): ByteArray =
+        u32(payload.size) + byteArrayOf(0, 1, curVer.toByte(), type.toByte()) + payload
+
 }

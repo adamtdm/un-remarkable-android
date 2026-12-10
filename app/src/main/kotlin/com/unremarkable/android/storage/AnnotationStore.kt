@@ -156,4 +156,24 @@ class AnnotationStore(private val storageDir: File) {
     fun isBookmarked(docId: String, page: Int): Boolean {
         return getBookmarks(docId).contains(page)
     }
+
+    fun setBookmarks(docId: String, pages: Set<Int>) {
+        val safeDocId = docId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+        val file = File(storageDir, "${safeDocId}_bookmarks.json")
+        if (pages.isEmpty()) {
+            if (file.exists()) file.delete()
+        } else {
+            try {
+                file.writeText(json.encodeToString(pages.toList().sorted()), StandardCharsets.UTF_8)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun clearByPrefix(docIdPrefix: String) {
+        val safePrefix = docIdPrefix.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+        if (safePrefix.isEmpty()) return
+        try {
+            storageDir.listFiles { _, name -> name.startsWith(safePrefix) }?.forEach { it.delete() }
+        } catch (_: Exception) {}
+    }
 }

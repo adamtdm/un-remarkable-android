@@ -37,22 +37,30 @@ class FileBlobStore(private val baseDir: File) : BlobStore {
 
     override fun putBlob(hash: String, data: ByteArray): File {
         val file = getBlobFile(hash)
-        val parent = file.parentFile
-        if (parent != null && !parent.exists()) {
-            parent.mkdirs()
+        val dir = (file.parentFile ?: baseDir).apply {
+            if (!exists()) {
+                mkdirs()
+            }
         }
-        val tmpFile = File(parent, "$hash.tmp")
-        tmpFile.writeBytes(data)
+        val prefix = if (hash.length >= 3) "$hash." else "blob_${hash}."
+        val tmpFile = File.createTempFile(prefix, ".tmp", dir)
         try {
-            Files.move(
-                tmpFile.toPath(),
-                file.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
-        } catch (e: Exception) {
-            // Fallback for filesystems that do not support ATOMIC_MOVE
-            Files.move(tmpFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            tmpFile.writeBytes(data)
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (e: Exception) {
+                // Fallback for filesystems that do not support ATOMIC_MOVE
+                Files.move(tmpFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
         }
         return file
     }

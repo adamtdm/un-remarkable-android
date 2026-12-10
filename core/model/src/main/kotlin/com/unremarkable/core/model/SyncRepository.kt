@@ -1,5 +1,7 @@
 package com.unremarkable.core.model
 
+import java.util.UUID
+
 interface SyncRepository {
     fun getLocalRootHash(): String
     fun getLocalGeneration(): Long
@@ -9,6 +11,31 @@ interface SyncRepository {
         docs.forEach { upsertDocument(it) }
     }
     fun markDocumentDeleted(id: String)
+    fun markDocumentsDeleted(ids: Collection<String>) {
+        ids.forEach { markDocumentDeleted(it) }
+    }
+    fun moveDocuments(ids: Collection<String>, newParentId: String) {
+        val now = System.currentTimeMillis()
+        val updated = ids.mapNotNull { id ->
+            getDocument(id)?.copy(parent = newParentId, lastModified = now)
+        }
+        if (updated.isNotEmpty()) {
+            upsertDocuments(updated)
+        }
+    }
+    fun createLocalFolder(name: String, parentId: String = ""): DocumentItem {
+        val clean = name.trim().ifEmpty { "New Folder" }
+        val folder = DocumentItem(
+            id = UUID.randomUUID().toString(),
+            visibleName = clean,
+            parent = parentId,
+            isFolder = true,
+            lastModified = System.currentTimeMillis(),
+            localOnly = true
+        )
+        upsertDocument(folder)
+        return folder
+    }
     fun getAllDocuments(): List<DocumentItem>
     fun getDocumentsInFolder(parentId: String): List<DocumentItem>
     fun getDocument(id: String): DocumentItem?

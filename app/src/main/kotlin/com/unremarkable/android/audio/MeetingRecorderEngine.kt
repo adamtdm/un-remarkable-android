@@ -19,7 +19,7 @@ data class MeetingRecordingResult(
     val durationSeconds: Long
 )
 
-class MeetingRecorderEngine(private val context: Context) {
+class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var mediaRecorder: MediaRecorder? = null
@@ -236,6 +236,41 @@ class MeetingRecorderEngine(private val context: Context) {
             transcript = finalTranscript,
             durationSeconds = durationSeconds
         )
+    }
+
+    /**
+     * Stops any active recording/recognition, frees hardware resources, and cancels the internal coroutine scope.
+     */
+    fun release() {
+        isRecording = false
+        timerJob?.cancel()
+        timerJob = null
+
+        try {
+            mediaRecorder?.apply {
+                try { stop() } catch (_: Exception) {}
+                release()
+            }
+        } catch (_: Exception) {}
+        mediaRecorder = null
+
+        try {
+            speechRecognizer?.apply {
+                try { stopListening() } catch (_: Exception) {}
+                destroy()
+            }
+        } catch (_: Exception) {}
+        speechRecognizer = null
+
+        onTranscriptChanged = null
+        onRmsChanged = null
+        onDurationTick = null
+        onErrorOccurred = null
+        scope.cancel()
+    }
+
+    override fun close() {
+        release()
     }
 
     companion object {

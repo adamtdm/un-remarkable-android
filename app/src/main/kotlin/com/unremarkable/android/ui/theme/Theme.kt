@@ -2,10 +2,17 @@ package com.unremarkable.android.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import com.unremarkable.android.storage.AccentColorPreset
+import kotlin.math.pow
 
 // Light Theme: Tactile Warm Paper & Charcoal Ink (matching container app style.css [data-theme="light"])
 val PaperBgPrimary = Color(0xFFF6F5F1)       // var(--bg-primary): Warm Tactile Paper
@@ -58,8 +65,14 @@ private val DarkColorScheme = darkColorScheme(
     outlineVariant = BasaltBorderStrong,
     secondary = ChalkTextPrimary,
     onSecondary = BasaltBgPrimary,
+    secondaryContainer = BasaltBgTertiary,
+    onSecondaryContainer = ChalkTextPrimary,
     tertiary = StatusWarning,
-    onTertiary = BasaltBgPrimary
+    onTertiary = BasaltBgPrimary,
+    error = StatusDanger,
+    onError = BasaltBgPrimary,
+    errorContainer = Color(0xFF3F1D1D),
+    onErrorContainer = Color(0xFFFECACA)
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -77,19 +90,218 @@ private val LightColorScheme = lightColorScheme(
     outlineVariant = PaperBorderStrong,
     secondary = CharcoalTextPrimary,
     onSecondary = PaperBgSecondary,
+    secondaryContainer = PaperBgTertiary,
+    onSecondaryContainer = CharcoalTextPrimary,
     tertiary = StatusWarning,
-    onTertiary = PaperBgPrimary
+    onTertiary = PaperBgPrimary,
+    error = StatusDangerLight,
+    onError = PaperBgSecondary,
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF7F1D1D)
 )
+
+val UnremarkableTypography = Typography(
+    titleLarge = TextStyle(
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.2).sp
+    ),
+    titleMedium = TextStyle(
+        fontSize = 17.sp,
+        lineHeight = 23.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.15).sp
+    ),
+    titleSmall = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+        fontWeight = FontWeight.SemiBold
+    ),
+    bodyLarge = TextStyle(
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
+        fontWeight = FontWeight.Normal
+    ),
+    bodyMedium = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+        fontWeight = FontWeight.Normal
+    ),
+    bodySmall = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        fontWeight = FontWeight.Normal
+    ),
+    labelLarge = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+        fontWeight = FontWeight.Medium
+    ),
+    labelMedium = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.Medium
+    ),
+    labelSmall = TextStyle(
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.2.sp
+    )
+)
+
+data class ResolvedAccent(
+    val accent: Color,
+    val onAccent: Color,
+    val container: Color,
+    val onContainer: Color
+)
+
+private val HEX6_REGEX = Regex("^[0-9a-fA-F]{6}$")
+private val HEX3_REGEX = Regex("^[0-9a-fA-F]{3}$")
+
+fun normalizeAccentHex(raw: String?, fallback: String = "#FF4D94"): String {
+    val cleaned = raw?.trim()?.removePrefix("#").orEmpty()
+    return when {
+        HEX6_REGEX.matches(cleaned) -> "#${cleaned.uppercase()}"
+        HEX3_REGEX.matches(cleaned) -> {
+            val expanded = buildString(6) {
+                for (ch in cleaned) {
+                    append(ch)
+                    append(ch)
+                }
+            }
+            "#${expanded.uppercase()}"
+        }
+        else -> fallback.uppercase()
+    }
+}
+
+fun parseHexColorOrNull(hex: String?): Color? {
+    val cleaned = hex?.trim()?.removePrefix("#").orEmpty()
+    val full = when {
+        HEX6_REGEX.matches(cleaned) -> cleaned
+        HEX3_REGEX.matches(cleaned) -> buildString(6) { cleaned.forEach { append(it); append(it) } }
+        else -> return null
+    }
+    val rgb = full.toLongOrNull(16) ?: return null
+    return Color(0xFF000000L or rgb)
+}
+
+fun computeOnAccentColor(color: Color): Color {
+    fun linearize(c: Float): Double =
+        if (c <= 0.03928f) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+    val luminance = 0.2126 * linearize(color.red) +
+        0.7152 * linearize(color.green) +
+        0.0722 * linearize(color.blue)
+    return if (luminance > 0.36) Color(0xFF0B0B0C) else Color.White
+}
+
+fun resolveAccentColors(
+    preset: AccentColorPreset,
+    customHex: String,
+    darkTheme: Boolean,
+    experimentalUi: Boolean = false
+): ResolvedAccent {
+    val effectivePreset = if (preset == AccentColorPreset.DEFAULT) {
+        if (experimentalUi) AccentColorPreset.ROSE else AccentColorPreset.MONO
+    } else {
+        preset
+    }
+
+    val accent: Color
+    val onAccent: Color
+    when (effectivePreset) {
+        AccentColorPreset.ROSE -> {
+            accent = if (darkTheme) Color(0xFFFF4D94) else Color(0xFFE0006B)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.COBALT -> {
+            accent = if (darkTheme) Color(0xFF5B9BFF) else Color(0xFF1D5CE6)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.EMERALD -> {
+            accent = if (darkTheme) Color(0xFF34D399) else Color(0xFF058A5E)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.AMBER -> {
+            accent = if (darkTheme) Color(0xFFFBBF24) else Color(0xFFB86B00)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.VIOLET -> {
+            accent = if (darkTheme) Color(0xFFA78BFA) else Color(0xFF6D28D9)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.CORAL -> {
+            accent = if (darkTheme) Color(0xFFFF785A) else Color(0xFFD94126)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.TEAL -> {
+            accent = if (darkTheme) Color(0xFF2DD4BF) else Color(0xFF0F766E)
+            onAccent = if (darkTheme) Color(0xFF0B0B0C) else Color.White
+        }
+        AccentColorPreset.CUSTOM -> {
+            val normalized = normalizeAccentHex(customHex, if (darkTheme) "#FF4D94" else "#E0006B")
+            accent = parseHexColorOrNull(normalized) ?: if (darkTheme) Color(0xFFFF4D94) else Color(0xFFE0006B)
+            onAccent = computeOnAccentColor(accent)
+        }
+        AccentColorPreset.MONO, AccentColorPreset.DEFAULT -> {
+            accent = if (darkTheme) ChalkTextPrimary else CharcoalTextPrimary
+            onAccent = if (darkTheme) BasaltBgPrimary else PaperBgSecondary
+        }
+    }
+
+    val isMonochrome = effectivePreset == AccentColorPreset.MONO || effectivePreset == AccentColorPreset.DEFAULT
+    val container = when {
+        isMonochrome && darkTheme -> BasaltBgTertiary
+        isMonochrome && !darkTheme -> PaperBgTertiary
+        darkTheme -> lerp(BasaltBgSecondary, accent, 0.24f)
+        else -> lerp(PaperBgSecondary, accent, 0.14f)
+    }
+    val onContainer = when {
+        isMonochrome && darkTheme -> ChalkTextPrimary
+        isMonochrome && !darkTheme -> CharcoalTextPrimary
+        darkTheme -> lerp(Color.White, accent, 0.28f)
+        else -> lerp(CharcoalTextPrimary, accent, 0.55f)
+    }
+
+    return ResolvedAccent(
+        accent = accent,
+        onAccent = onAccent,
+        container = container,
+        onContainer = onContainer
+    )
+}
 
 @Composable
 fun UnremarkableTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    accentPreset: AccentColorPreset = AccentColorPreset.DEFAULT,
+    customAccentHex: String = "#FF4D94",
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val resolved = resolveAccentColors(
+        preset = accentPreset,
+        customHex = customAccentHex,
+        darkTheme = darkTheme,
+        experimentalUi = false
+    )
+    val baseScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val colorScheme = baseScheme.copy(
+        primary = resolved.accent,
+        onPrimary = resolved.onAccent,
+        primaryContainer = resolved.container,
+        onPrimaryContainer = resolved.onContainer,
+        secondary = resolved.accent,
+        onSecondary = resolved.onAccent,
+        secondaryContainer = resolved.container,
+        onSecondaryContainer = resolved.onContainer
+    )
 
     MaterialTheme(
         colorScheme = colorScheme,
+        typography = UnremarkableTypography,
         content = content
     )
 }

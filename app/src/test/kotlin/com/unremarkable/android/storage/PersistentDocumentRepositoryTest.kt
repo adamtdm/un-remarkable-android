@@ -87,4 +87,59 @@ class PersistentDocumentRepositoryTest {
         assertNotNull(loadedDoc)
         assertEquals(42, loadedDoc?.lastOpenedPage)
     }
+
+    @Test
+    fun `test pin, rename, and undo restore document persist across instances`(@TempDir tempDir: File) {
+        val docFile = File(tempDir, "library_documents.json")
+        val repo1 = PersistentDocumentRepository(docFile = docFile, prefs = null)
+        repo1.upsertDocument(DocumentItem(id = "note-1", visibleName = "Draft Notes", pinned = false))
+
+        repo1.setDocumentPinned("note-1", true)
+        repo1.renameDocument("note-1", "Final Notes")
+        repo1.markDocumentDeleted("note-1")
+        assertNull(repo1.getDocument("note-1"))
+
+        repo1.restoreDocument("note-1")
+
+        val repo2 = PersistentDocumentRepository(docFile = docFile, prefs = null)
+        val restored = repo2.getDocument("note-1")
+        assertNotNull(restored)
+        assertTrue(restored!!.pinned)
+        assertEquals("Final Notes", restored.visibleName)
+    }
+
+    @Test
+    fun `test createLocalFolder, moveDocuments, and batch markDocumentsDeleted`(@TempDir tempDir: File) {
+        val docFile = File(tempDir, "library_documents.json")
+        val repo1 = PersistentDocumentRepository(docFile = docFile, prefs = null)
+
+        val folder = repo1.createLocalFolder("Projects", parentId = "")
+        assertTrue(folder.isFolder)
+        assertTrue(folder.localOnly)
+        assertEquals("Projects", folder.visibleName)
+
+        repo1.upsertDocuments(
+            listOf(
+                DocumentItem(id = "d1", visibleName = "Spec A", parent = ""),
+                DocumentItem(id = "d2", visibleName = "Spec B", parent = ""),
+                DocumentItem(id = "d3", visibleName = "Keep Me", parent = "")
+            )
+        )
+
+        repo1.moveDocuments(listOf("d1", "d2"), folder.id)
+        assertEquals(folder.id, repo1.getDocument("d1")?.parent)
+        assertEquals(folder.id, repo1.getDocument("d2")?.parent)
+        assertEquals("", repo1.getDocument("d3")?.parent)
+
+        repo1.markDocumentsDeleted(listOf("d1", "d2"))
+        assertNull(repo1.getDocument("d1"))
+        assertNull(repo1.getDocument("d2"))
+        assertNotNull(repo1.getDocument("d3"))
+
+        val repo2 = PersistentDocumentRepository(docFile = docFile, prefs = null)
+        assertNotNull(repo2.getDocument(folder.id))
+        assertNull(repo2.getDocument("d1"))
+        assertNull(repo2.getDocument("d2"))
+        assertNotNull(repo2.getDocument("d3"))
+    }
 }

@@ -25,4 +25,11 @@ data class DocumentItem(
     val pages: List<PageRef> = emptyList(),
     val localOnly: Boolean = false,
     val lastOpenedPage: Int = 0
-)
+) {
+    val isDemoSeed: Boolean
+        get() = id.startsWith(DEMO_SEED_ID_PREFIX)
+
+    companion object {
+        const val DEMO_SEED_ID_PREFIX = "demo_seed_"
+    }
+}

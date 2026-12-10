@@ -34,6 +34,12 @@ class DrawnStroke(
     val strokeWidth: Float,
     val opacity: Float = 1.0f
 ) {
+    /**
+     * New strokes are stored normalized to `0f..1f` relative to canvas dimensions so they align
+     * cleanly across screen orientations and PDF export. Legacy raw-pixel strokes (> 1.5f) remain supported.
+     */
+    val isNormalized: Boolean = points.isNotEmpty() && points.all { it.x <= 1.5f && it.y <= 1.5f }
+
     val path: Path by lazy {
         Path().apply {
             if (points.isNotEmpty()) {
@@ -50,8 +56,32 @@ class DrawnStroke(
     private val minY: Float = points.minOfOrNull { it.y } ?: 0f
     private val maxY: Float = points.maxOfOrNull { it.y } ?: 0f
 
-    fun intersects(eraserPoints: List<Offset>, threshold: Float): Boolean {
+    fun buildPath(canvasWidth: Float, canvasHeight: Float, out: Path = Path()): Path {
+        out.reset()
+        if (points.isEmpty()) return out
+        val sx = if (isNormalized) canvasWidth else 1f
+        val sy = if (isNormalized) canvasHeight else 1f
+        out.moveTo(points.first().x * sx, points.first().y * sy)
+        for (i in 1 until points.size) {
+            out.lineTo(points[i].x * sx, points[i].y * sy)
+        }
+        return out
+    }
+
+    fun intersects(
+        eraserPoints: List<Offset>,
+        threshold: Float,
+        canvasWidth: Float = 1f,
+        canvasHeight: Float = 1f
+    ): Boolean {
         if (points.isEmpty() || eraserPoints.isEmpty()) return false
+
+        val sx = if (isNormalized) canvasWidth else 1f
+        val sy = if (isNormalized) canvasHeight else 1f
+        val sMinX = minX * sx
+        val sMaxX = maxX * sx
+        val sMinY = minY * sy
+        val sMaxY = maxY * sy
 
         val eMinX = eraserPoints.minOfOrNull { it.x } ?: return false
         val eMaxX = eraserPoints.maxOfOrNull { it.x } ?: return false
@@ -59,17 +89,19 @@ class DrawnStroke(
         val eMaxY = eraserPoints.maxOfOrNull { it.y } ?: return false
 
         // Bounding box test
-        if (eMaxX < minX - threshold || eMinX > maxX + threshold ||
-            eMaxY < minY - threshold || eMinY > maxY + threshold
+        if (eMaxX < sMinX - threshold || eMinX > sMaxX + threshold ||
+            eMaxY < sMinY - threshold || eMinY > sMaxY + threshold
         ) {
             return false
         }
 
         val threshSq = threshold * threshold
         for (pt in points) {
+            val px = pt.x * sx
+            val py = pt.y * sy
             for (e in eraserPoints) {
-                val dx = e.x - pt.x
-                val dy = e.y - pt.y
+                val dx = e.x - px
+                val dy = e.y - py
                 if (dx * dx + dy * dy <= threshSq) return true
             }
         }
@@ -85,18 +117,18 @@ fun DrawingCanvas(
     onStrokesChanged: (List<DrawnStroke>) -> Unit,
     selectedTool: ToolType? = null,
     selectedColor: PenColor? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onToolSelected: ((ToolType) -> Unit)? = null,
+    onColorSelected: ((PenColor) -> Unit)? = null
 ) {
-    var internalTool by remember { mutableStateOf(ToolType.FINELINER) }
-    var internalColor by remember { mutableStateOf(PenColor.BLACK) }
-
-    val activeTool = selectedTool ?: internalTool
-    val activeColor = selectedColor ?: internalColor
+    var activeTool by remember(selectedTool) { mutableStateOf(selectedTool ?: ToolType.FINELINER) }
+    var activeColor by remember(selectedColor) { mutableStateOf(selectedColor ?: PenColor.BLACK) }
     var undoStack by remember { mutableStateOf<List<List<DrawnStroke>>>(emptyList()) }
 
-    // Live stroke state during active touch drag
+    // Live stroke state during active touch drag (in canvas pixels during drag; normalized on save)
     val livePoints = remember { mutableStateListOf<Offset>() }
     val livePath = remember { Path() }
+    val renderPath = remember { Path() }
     var liveTick by remember { mutableIntStateOf(0) }
 
     val currentColorRgba = RmPalette.getColor(activeColor.value, isDarkMode)
@@ -140,17 +172,23 @@ fun DrawingCanvas(
                                 }
                                 val opacity = if (activeTool == ToolType.HIGHLIGHTER) 0.35f else 1.0f
 
+                                val canvasW = size.width.toFloat().coerceAtLeast(1f)
+                                val canvasH = size.height.toFloat().coerceAtLeast(1f)
+
                                 undoStack = undoStack + listOf(strokes)
                                 if (activeTool == ToolType.ERASER) {
                                     // Remove strokes touched by eraser with bounding box acceleration
                                     val eraserPoints = livePoints.toList()
                                     val remaining = strokes.filterNot { stroke ->
-                                        stroke.intersects(eraserPoints, 32f)
+                                        stroke.intersects(eraserPoints, 32f, canvasW, canvasH)
                                     }
                                     onStrokesChanged(remaining)
                                 } else {
+                                    val normalizedPoints = livePoints.map { pt ->
+                                        Offset(pt.x / canvasW, pt.y / canvasH)
+                                    }
                                     val newStroke = DrawnStroke(
-                                        points = livePoints.toList(),
+                                        points = normalizedPoints,
                                         tool = activeTool,
                                         color = activeColor,
                                         strokeWidth = width,
@@ -170,13 +208,14 @@ fun DrawingCanvas(
             @Suppress("UNUSED_VARIABLE")
             val tick = liveTick
 
-            // Render existing strokes (using cached Path instances)
+            // Render existing strokes (scaling normalized 0..1 coordinates to current canvas size)
             for (stroke in strokes) {
                 if (stroke.points.size < 2) continue
                 val strokeRgba = RmPalette.getColor(stroke.color.value, isDarkMode)
                 val c = Color(strokeRgba.r, strokeRgba.g, strokeRgba.b).copy(alpha = stroke.opacity)
+                stroke.buildPath(size.width, size.height, renderPath)
                 drawPath(
-                    path = stroke.path,
+                    path = renderPath,
                     color = c,
                     style = CanvasStroke(
                         width = stroke.strokeWidth,
@@ -232,7 +271,10 @@ fun DrawingCanvas(
                 ) {
                     // Tool Buttons
                     IconButton(
-                        onClick = { internalTool = ToolType.FINELINER },
+                        onClick = {
+                            activeTool = ToolType.FINELINER
+                            onToolSelected?.invoke(ToolType.FINELINER)
+                        },
                         colors = IconButtonDefaults.iconButtonColors(
                             containerColor = if (activeTool == ToolType.FINELINER) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                         )
@@ -241,7 +283,10 @@ fun DrawingCanvas(
                     }
 
                     IconButton(
-                        onClick = { internalTool = ToolType.MARKER },
+                        onClick = {
+                            activeTool = ToolType.MARKER
+                            onToolSelected?.invoke(ToolType.MARKER)
+                        },
                         colors = IconButtonDefaults.iconButtonColors(
                             containerColor = if (activeTool == ToolType.MARKER) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                         )
@@ -250,7 +295,10 @@ fun DrawingCanvas(
                     }
 
                     IconButton(
-                        onClick = { internalTool = ToolType.HIGHLIGHTER },
+                        onClick = {
+                            activeTool = ToolType.HIGHLIGHTER
+                            onToolSelected?.invoke(ToolType.HIGHLIGHTER)
+                        },
                         colors = IconButtonDefaults.iconButtonColors(
                             containerColor = if (activeTool == ToolType.HIGHLIGHTER) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                         )
@@ -259,7 +307,10 @@ fun DrawingCanvas(
                     }
 
                     IconButton(
-                        onClick = { internalTool = ToolType.PENCIL },
+                        onClick = {
+                            activeTool = ToolType.PENCIL
+                            onToolSelected?.invoke(ToolType.PENCIL)
+                        },
                         colors = IconButtonDefaults.iconButtonColors(
                             containerColor = if (activeTool == ToolType.PENCIL) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                         )
@@ -268,7 +319,10 @@ fun DrawingCanvas(
                     }
 
                     IconButton(
-                        onClick = { internalTool = ToolType.ERASER },
+                        onClick = {
+                            activeTool = ToolType.ERASER
+                            onToolSelected?.invoke(ToolType.ERASER)
+                        },
                         colors = IconButtonDefaults.iconButtonColors(
                             containerColor = if (activeTool == ToolType.ERASER) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                         )
@@ -284,7 +338,10 @@ fun DrawingCanvas(
                         val rgba = RmPalette.getColor(color.value, isDarkMode)
                         val c = Color(rgba.r, rgba.g, rgba.b)
                         IconButton(
-                            onClick = { internalColor = color },
+                            onClick = {
+                                activeColor = color
+                                onColorSelected?.invoke(color)
+                            },
                             modifier = Modifier.size(28.dp)
                         ) {
                             Surface(

@@ -28,7 +28,25 @@ data class HighlightRect(
     val w: Float,
     val h: Float,
     val color: PenColor = PenColor.HIGHLIGHT,
-    val explicitColor: Rgba? = null
+    val explicitColor: Rgba? = null,
+    val text: String = ""
+)
+
+data class Highlight(
+    val text: String,
+    val color: PenColor = PenColor.HIGHLIGHT,
+    val explicitColor: Rgba? = null,
+    val y: Float = 0f,
+    val x: Float = 0f
+)
+
+data class PastedImage(
+    val fileName: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val parentGroupId: Pair<Int, Int>? = null
 )
 
 enum class ParagraphStyle(val code: Int, val lineHeight: Float) {
@@ -57,7 +75,9 @@ data class Page(
     val layers: List<Layer> = emptyList(),
     val centerOriginX: Boolean = false,
     val highlights: List<HighlightRect> = emptyList(),
+    val textHighlights: List<Highlight> = emptyList(),
     val typedParagraphs: List<TypedParagraph> = emptyList(),
+    val pastedImages: List<PastedImage> = emptyList(),
     val textPosX: Float = -468f,
     val textPosY: Float = 234f,
     val textWidth: Float = 936f
@@ -65,12 +85,36 @@ data class Page(
     val hasContent: Boolean
         get() = layers.any { it.strokes.isNotEmpty() } ||
             highlights.isNotEmpty() ||
+            pastedImages.isNotEmpty() ||
             typedParagraphs.any { it.text.isNotBlank() }
+
+    /**
+     * The tablet lets you scroll a notebook page down past its frame. This is the page's full height:
+     * the frame ([height]), grown in thirds of a frame to hold all ink, highlights, pasted images,
+     * and typed text plus a margin.
+     * [height] stays the frame so PDF annotation overlays keep their scale.
+     */
+    val contentHeight: Int by lazy {
+        var bottom = 0f
+        for (l in layers) for (s in l.strokes) if (s.tool != ToolType.ERASER) for (p in s.points) if (p.y > bottom) bottom = p.y
+        for (h in highlights) bottom = maxOf(bottom, h.y + h.h)
+        for (img in pastedImages) bottom = maxOf(bottom, img.y + img.height)
+        if (typedParagraphs.any { it.text.isNotBlank() }) {
+            bottom = maxOf(bottom, textPosY + TEXT_TOP_Y + typedParagraphs.sumOf { it.style.lineHeight.toDouble() }.toFloat())
+        }
+        val needed = bottom + 120f
+        if (needed <= height) height
+        else {
+            val step = height / 3f
+            height + (kotlin.math.ceil((needed - height) / step) * step).toInt()
+        }
+    }
 
     companion object {
         const val DEFAULT_WIDTH = 1404
         const val DEFAULT_HEIGHT = 1872
         const val PAPER_PRO_WIDTH = 1620
         const val PAPER_PRO_HEIGHT = 2160
+        private const val TEXT_TOP_Y = -88f
     }
 }

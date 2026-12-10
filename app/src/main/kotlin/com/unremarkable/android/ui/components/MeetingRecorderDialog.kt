@@ -113,9 +113,7 @@ fun MeetingRecorderDialog(
 
     DisposableEffect(engine) {
         onDispose {
-            if (isRecording) {
-                engine.stopRecording()
-            }
+            engine.release()
         }
     }
 

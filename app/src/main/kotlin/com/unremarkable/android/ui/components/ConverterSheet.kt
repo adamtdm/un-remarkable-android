@@ -74,17 +74,33 @@ fun ConverterSheet(
             // Target Device Profile
             Text(text = "Target Device Profile", style = MaterialTheme.typography.labelLarge)
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val profiles = listOf(DeviceProfile.PAPER_PRO, DeviceProfile.RM2, DeviceProfile.RM1)
+                val profiles = listOf(
+                    DeviceProfile.PAPER_PRO,
+                    DeviceProfile.PAPER_PRO_MOVE,
+                    DeviceProfile.RM2,
+                    DeviceProfile.RM1
+                )
                 profiles.forEachIndexed { index, profile ->
                     SegmentedButton(
                         selected = selectedProfile == profile,
                         onClick = { selectedProfile = profile },
                         shape = SegmentedButtonDefaults.itemShape(index = index, count = profiles.size)
                     ) {
-                        Text(if (profile == DeviceProfile.PAPER_PRO) "Paper Pro" else profile.displayName.replace("reMarkable ", ""))
+                        val label = when (profile) {
+                            DeviceProfile.PAPER_PRO -> "Paper Pro"
+                            DeviceProfile.PAPER_PRO_MOVE -> "Move"
+                            DeviceProfile.RM2 -> "RM2"
+                            DeviceProfile.RM1 -> "RM1"
+                        }
+                        Text(label, maxLines = 1)
                     }
                 }
             }
+            Text(
+                text = "${if (selectedProfile == DeviceProfile.PAPER_PRO_MOVE) "reMarkable Paper Pro Move" else selectedProfile.displayName} • ${selectedProfile.width}×${selectedProfile.height} (${if (selectedProfile.isColor) "Color" else "Monochrome"})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             // 5-Stop Quality Slider
             Row(

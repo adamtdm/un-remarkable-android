@@ -1,5 +1,6 @@
 package com.unremarkable.android.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
@@ -13,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuOpen
@@ -37,11 +39,14 @@ import androidx.compose.ui.unit.sp
 import com.unremarkable.android.R
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
+import com.unremarkable.android.storage.TaskItem
 import com.unremarkable.android.ui.screens.DocumentFilter
 import com.unremarkable.android.ui.screens.LibraryScreen
 import com.unremarkable.android.ui.screens.LibrarySort
 import com.unremarkable.android.ui.screens.LibraryViewMode
 import com.unremarkable.android.ui.screens.ReaderScreen
+import com.unremarkable.android.ui.screens.TasksScreen
+import com.unremarkable.android.ui.screens.ToolsScreen
 import com.unremarkable.core.cloud.BlobStore
 import com.unremarkable.core.cloud.RMCloudClient
 import com.unremarkable.core.model.DocumentItem
@@ -53,29 +58,63 @@ private val EaseOutExpo = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 private val SIDEBAR_MINIMIZED_WIDTH = 72.dp
 private val SIDEBAR_EXPANDED_WIDTH = 248.dp
 
+enum class PhoneTab(val label: String) {
+    LIBRARY("Library"),
+    TASKS("Tasks"),
+    PINNED("Pinned"),
+    TOOLS("Tools")
+}
+
 @Composable
 fun AdaptiveScaffold(
     documents: List<DocumentItem>,
+    tasks: List<TaskItem> = emptyList(),
+    isAuthenticated: Boolean = true,
     isSyncing: Boolean,
+    isScanningTasks: Boolean = false,
     syncStatusMessage: String = "",
     syncGeneration: Long,
     currentFolderId: String,
     onOpenFolder: (String) -> Unit,
     onSyncNow: () -> Unit,
+    onPairAccount: () -> Unit = {},
     onQuickCapture: () -> Unit,
+    onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
+    onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
+    availableUpdateVersion: String? = null,
+    onCheckForUpdate: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenMeetingRecorder: () -> Unit = {},
     onOptimizeCurrentPdf: ((File, String) -> Unit)? = null,
     selectedDocument: DocumentItem?,
+    selectedDocumentInitialPage: Int? = null,
     onSelectDocument: (DocumentItem?) -> Unit,
+    onOpenDocumentAtPage: (DocumentItem, Int) -> Unit = { doc, _ -> onSelectDocument(doc) },
+    onAddTask: (String) -> Unit = {},
+    onToggleTask: (TaskItem, Boolean) -> Unit = { _, _ -> },
+    onDeleteTask: (TaskItem) -> Unit = {},
+    onRestoreTask: (TaskItem) -> Unit = {},
+    onMarkAllTasksComplete: () -> List<TaskItem> = { emptyList() },
+    onRestoreTasks: (List<TaskItem>) -> Unit = {},
+    onScanNotebooksForTasks: () -> Unit = {},
+    onSyncTasksNotebook: () -> Unit = {},
     blobStore: BlobStore? = null,
     annotationStore: AnnotationStore? = null,
     appSettings: AppSettings? = null,
     cloudClient: RMCloudClient? = null,
     initialIsSidebarMinimized: Boolean = false,
     onSidebarMinimizedChanged: ((Boolean) -> Unit)? = null,
+    onTogglePin: (DocumentItem) -> Unit = {},
+    onRenameDocument: (DocumentItem, String) -> Unit = { _, _ -> },
     onDeleteDocument: (DocumentItem) -> Unit = {},
+    onDeleteDocuments: ((List<DocumentItem>) -> Unit)? = null,
+    onRestoreDocument: (DocumentItem) -> Unit = {},
+    onCreateFolder: (name: String, parentId: String) -> Unit = { _, _ -> },
+    onMoveDocuments: (docIds: List<String>, destFolderId: String) -> Unit = { _, _ -> },
+    onEditTask: (String, String) -> Unit = { _, _ -> },
+    tasksNotebookSyncEnabled: Boolean = true,
+    onToggleTasksNotebookSync: (Boolean) -> Unit = {},
     onPageChanged: ((docId: String, pageIndex: Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -86,6 +125,13 @@ fun AdaptiveScaffold(
     var isReaderFullscreen by remember(selectedDocument?.id) { mutableStateOf(false) }
     var focusSearchTrigger by remember { mutableLongStateOf(0L) }
     var showFavoritesShelf by remember { mutableStateOf(false) }
+    var activePhoneTab by remember { mutableStateOf(PhoneTab.LIBRARY) }
+    var showFoldableTasks by remember { mutableStateOf(false) }
+
+    val openTaskCount = remember(tasks) { tasks.count { !it.completed } }
+    val activeDocCount = remember(documents) {
+        documents.count { !it.isFolder && !it.deleted && it.parent != "trash" }
+    }
 
     // Hoisted Library UI & per-folder scroll states so navigating between Grid <-> Reader never resets context
     val gridStates = remember { mutableMapOf<String, LazyGridState>() }
@@ -111,6 +157,8 @@ fun AdaptiveScaffold(
     fun goHome() {
         searchQuery = ""
         selectedFilter = DocumentFilter.ALL
+        showFoldableTasks = false
+        activePhoneTab = PhoneTab.LIBRARY
         onOpenFolder("")
         onSelectDocument(null)
     }
@@ -120,6 +168,8 @@ fun AdaptiveScaffold(
             if (event.isCtrlPressed || event.isMetaPressed) {
                 when (event.key) {
                     Key.F -> {
+                        showFoldableTasks = false
+                        activePhoneTab = PhoneTab.LIBRARY
                         onSelectDocument(null)
                         focusSearchTrigger = System.currentTimeMillis()
                         true
@@ -161,6 +211,8 @@ fun AdaptiveScaffold(
                         isMinimized = isSidebarMinimized,
                         isSyncing = isSyncing,
                         documents = documents,
+                        openTaskCount = openTaskCount,
+                        isTasksActive = selectedDocument == null && showFoldableTasks,
                         currentFolderId = currentFolderId,
                         selectedDocument = selectedDocument,
                         selectedFilter = selectedFilter,
@@ -168,19 +220,26 @@ fun AdaptiveScaffold(
                         onToggleMinimized = { setMinimized(!isSidebarMinimized) },
                         onGoHome = ::goHome,
                         onBackToLibrary = {
+                            showFoldableTasks = false
                             if (selectedDocument != null) {
                                 onSelectDocument(null)
                             } else {
                                 goHome()
                             }
                         },
+                        onTasksClick = {
+                            onSelectDocument(null)
+                            showFoldableTasks = true
+                        },
                         onSearchClick = {
+                            showFoldableTasks = false
                             if (selectedDocument != null) {
                                 onSelectDocument(null)
                             }
                             focusSearchTrigger = System.currentTimeMillis()
                         },
                         onPinnedClick = {
+                            showFoldableTasks = false
                             if (selectedDocument != null) {
                                 showFavoritesShelf = true
                             } else {
@@ -193,11 +252,15 @@ fun AdaptiveScaffold(
                         },
                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                         onQuickCapture = onQuickCapture,
+                        onOpenWebClipper = onOpenWebClipper,
                         onOpenConverter = onOpenConverter,
                         onSyncNow = onSyncNow,
                         onOpenSettings = onOpenSettings,
                         onEnterFullscreen = { isReaderFullscreen = true },
-                        onSelectDocument = { doc -> onSelectDocument(doc) }
+                        onSelectDocument = { doc ->
+                            showFoldableTasks = false
+                            onSelectDocument(doc)
+                        }
                     )
                     VerticalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 }
@@ -210,77 +273,107 @@ fun AdaptiveScaffold(
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 AnimatedContent(
-                    targetState = selectedDocument,
-                    contentKey = { it != null },
-                    transitionSpec = {
-                        if (targetState != null) {
-                            (fadeIn(tween(220, easing = EaseOutExpo)) +
-                                scaleIn(initialScale = 0.97f, animationSpec = tween(240, easing = EaseOutExpo)))
-                                .togetherWith(fadeOut(tween(140)))
-                        } else {
-                            (fadeIn(tween(200, easing = EaseOutExpo)) +
-                                scaleIn(initialScale = 0.985f, animationSpec = tween(220, easing = EaseOutExpo)))
-                                .togetherWith(
-                                    fadeOut(tween(150)) +
-                                        scaleOut(targetScale = 0.97f, animationSpec = tween(180, easing = EaseOutExpo))
-                                )
+                    targetState = Triple(selectedDocument, showFoldableTasks, selectedDocumentInitialPage),
+                    contentKey = { (doc, tasksOpen, _) ->
+                        when {
+                            doc != null -> "reader:${doc.id}"
+                            tasksOpen -> "tasks"
+                            else -> "library"
                         }
+                    },
+                    transitionSpec = {
+                        fadeIn(tween(200, easing = EaseOutExpo)) togetherWith fadeOut(tween(140))
                     },
                     label = "FoldableStageTransition",
                     modifier = Modifier.fillMaxSize()
-                ) { targetDoc ->
-                    if (targetDoc != null) {
-                        ReaderScreen(
-                            document = targetDoc,
-                            allDocuments = documents,
-                            blobStore = blobStore,
-                            annotationStore = annotationStore,
-                            appSettings = appSettings,
-                            cloudClient = cloudClient,
-                            isFoldable = true,
-                            isFullscreen = isReaderFullscreen,
-                            isBackEnabled = selectedDocument != null,
-                            onToggleFullscreen = { isReaderFullscreen = !isReaderFullscreen },
-                            onSelectDocument = { onSelectDocument(it) },
-                            onOpenMeetingRecorder = onOpenMeetingRecorder,
-                            onOptimizeCurrentPdf = onOptimizeCurrentPdf,
-                            onPageChanged = onPageChanged,
-                            onBack = { onSelectDocument(null) }
-                        )
-                    } else {
-                        LibraryScreen(
-                            documents = documents,
-                            isSyncing = isSyncing,
-                            syncStatusMessage = syncStatusMessage,
-                            syncGeneration = syncGeneration,
-                            currentFolderId = currentFolderId,
-                            blobStore = blobStore,
-                            isFoldable = true,
-                            hasSideRail = true,
-                            isBackEnabled = selectedDocument == null,
-                            focusSearchTrigger = focusSearchTrigger,
-                            gridStates = gridStates,
-                            listStates = listStates,
-                            externalSearchQuery = searchQuery,
-                            onExternalSearchQueryChange = { searchQuery = it },
-                            externalFilter = selectedFilter,
-                            onExternalFilterChange = { selectedFilter = it },
-                            externalSortMode = sortMode,
-                            onExternalSortModeChange = { sortMode = it },
-                            externalViewMode = viewMode,
-                            onExternalViewModeChange = ::updateViewMode,
-                            onMinimizeSidebar = { setMinimized(!isSidebarMinimized) },
-                            onGoHome = ::goHome,
-                            onOpenDocument = { onSelectDocument(it) },
-                            onOpenFolder = onOpenFolder,
-                            onSyncNow = onSyncNow,
-                            onQuickCapture = onQuickCapture,
-                            onOpenConverter = onOpenConverter,
-                            onOpenSettings = onOpenSettings,
-                            onOpenMeetingRecorder = onOpenMeetingRecorder,
-                            onDeleteDocument = onDeleteDocument,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                ) { (targetDoc, tasksOpen, pageOverride) ->
+                    when {
+                        targetDoc != null -> {
+                            ReaderScreen(
+                                document = targetDoc,
+                                allDocuments = documents,
+                                blobStore = blobStore,
+                                annotationStore = annotationStore,
+                                appSettings = appSettings,
+                                cloudClient = cloudClient,
+                                isFoldable = true,
+                                isFullscreen = isReaderFullscreen,
+                                isBackEnabled = selectedDocument != null,
+                                initialPageOverride = pageOverride,
+                                onToggleFullscreen = { isReaderFullscreen = !isReaderFullscreen },
+                                onSelectDocument = { onSelectDocument(it) },
+                                onOpenMeetingRecorder = onOpenMeetingRecorder,
+                                onOptimizeCurrentPdf = onOptimizeCurrentPdf,
+                                onPageChanged = onPageChanged,
+                                onBack = { onSelectDocument(null) }
+                            )
+                        }
+                        tasksOpen -> {
+                            TasksScreen(
+                                tasks = tasks,
+                                documents = documents,
+                                isScanning = isScanningTasks,
+                                hasSideRail = true,
+                                onAddTask = onAddTask,
+                                onToggleTask = onToggleTask,
+                                onDeleteTask = onDeleteTask,
+                                onRestoreTask = onRestoreTask,
+                                onMarkAllOpenComplete = onMarkAllTasksComplete,
+                                onRestoreTasks = onRestoreTasks,
+                                onScanNotebooks = onScanNotebooksForTasks,
+                                onSyncTasksNotebook = onSyncTasksNotebook,
+                                onOpenDocumentAtPage = onOpenDocumentAtPage,
+                                onEditTask = onEditTask,
+                                tasksNotebookSyncEnabled = tasksNotebookSyncEnabled,
+                                onToggleTasksNotebookSync = onToggleTasksNotebookSync,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        else -> {
+                            LibraryScreen(
+                                documents = documents,
+                                isSyncing = isSyncing,
+                                syncStatusMessage = syncStatusMessage,
+                                syncGeneration = syncGeneration,
+                                currentFolderId = currentFolderId,
+                                blobStore = blobStore,
+                                isFoldable = true,
+                                hasSideRail = true,
+                                isAuthenticated = isAuthenticated,
+                                isBackEnabled = selectedDocument == null,
+                                focusSearchTrigger = focusSearchTrigger,
+                                gridStates = gridStates,
+                                listStates = listStates,
+                                externalSearchQuery = searchQuery,
+                                onExternalSearchQueryChange = { searchQuery = it },
+                                externalFilter = selectedFilter,
+                                onExternalFilterChange = { selectedFilter = it },
+                                externalSortMode = sortMode,
+                                onExternalSortModeChange = { sortMode = it },
+                                externalViewMode = viewMode,
+                                onExternalViewModeChange = ::updateViewMode,
+                                onMinimizeSidebar = { setMinimized(!isSidebarMinimized) },
+                                onGoHome = ::goHome,
+                                onOpenDocument = { onSelectDocument(it) },
+                                onOpenFolder = onOpenFolder,
+                                onSyncNow = onSyncNow,
+                                onPairAccount = onPairAccount,
+                                onQuickCapture = onQuickCapture,
+                                onOpenWebClipper = onOpenWebClipper,
+                                onOpenConverter = onOpenConverter,
+                                onOptimizeDocument = onOptimizeDocument,
+                                onOpenSettings = onOpenSettings,
+                                onOpenMeetingRecorder = onOpenMeetingRecorder,
+                                onTogglePin = onTogglePin,
+                                onRenameDocument = onRenameDocument,
+                                onDeleteDocument = onDeleteDocument,
+                                onDeleteDocuments = onDeleteDocuments,
+                                onRestoreDocument = onRestoreDocument,
+                                onCreateFolder = onCreateFolder,
+                                onMoveDocuments = onMoveDocuments,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
 
@@ -296,7 +389,11 @@ fun AdaptiveScaffold(
             }
         }
     } else {
-        // Phone Single-Pane Layout with Directional Slide + Fade Transitions
+        // Standard Phone Layout A: Thumb-Zone Material 3 Workspace (4-tab Bottom Navigation Bar)
+        BackHandler(enabled = selectedDocument == null && activePhoneTab != PhoneTab.LIBRARY) {
+            activePhoneTab = PhoneTab.LIBRARY
+        }
+
         Box(
             modifier = modifier
                 .fillMaxSize()
@@ -304,10 +401,10 @@ fun AdaptiveScaffold(
                 .then(keyModifier)
         ) {
             AnimatedContent(
-                targetState = selectedDocument,
-                contentKey = { it != null },
+                targetState = Pair(selectedDocument, selectedDocumentInitialPage),
+                contentKey = { (doc, _) -> doc != null },
                 transitionSpec = {
-                    if (targetState != null) {
+                    if (targetState.first != null) {
                         (slideInHorizontally(tween(260, easing = EaseOutExpo)) { it / 7 } +
                             fadeIn(tween(200)))
                             .togetherWith(
@@ -325,7 +422,7 @@ fun AdaptiveScaffold(
                 },
                 label = "PhoneStageTransition",
                 modifier = Modifier.fillMaxSize()
-            ) { targetDoc ->
+            ) { (targetDoc, pageOverride) ->
                 if (targetDoc != null) {
                     ReaderScreen(
                         document = targetDoc,
@@ -337,6 +434,7 @@ fun AdaptiveScaffold(
                         isFoldable = false,
                         isFullscreen = false,
                         isBackEnabled = selectedDocument != null,
+                        initialPageOverride = pageOverride,
                         onSelectDocument = { onSelectDocument(it) },
                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                         onOptimizeCurrentPdf = onOptimizeCurrentPdf,
@@ -344,38 +442,202 @@ fun AdaptiveScaffold(
                         onBack = { onSelectDocument(null) }
                     )
                 } else {
-                    LibraryScreen(
-                        documents = documents,
-                        isSyncing = isSyncing,
-                        syncStatusMessage = syncStatusMessage,
-                        syncGeneration = syncGeneration,
-                        currentFolderId = currentFolderId,
-                        blobStore = blobStore,
-                        isFoldable = false,
-                        hasSideRail = false,
-                        isBackEnabled = selectedDocument == null,
-                        focusSearchTrigger = focusSearchTrigger,
-                        gridStates = gridStates,
-                        listStates = listStates,
-                        externalSearchQuery = searchQuery,
-                        onExternalSearchQueryChange = { searchQuery = it },
-                        externalFilter = selectedFilter,
-                        onExternalFilterChange = { selectedFilter = it },
-                        externalSortMode = sortMode,
-                        onExternalSortModeChange = { sortMode = it },
-                        externalViewMode = viewMode,
-                        onExternalViewModeChange = ::updateViewMode,
-                        onGoHome = ::goHome,
-                        onOpenDocument = { onSelectDocument(it) },
-                        onOpenFolder = onOpenFolder,
-                        onSyncNow = onSyncNow,
-                        onQuickCapture = onQuickCapture,
-                        onOpenConverter = onOpenConverter,
-                        onOpenSettings = onOpenSettings,
-                        onOpenMeetingRecorder = onOpenMeetingRecorder,
-                        onDeleteDocument = onDeleteDocument,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    Scaffold(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        bottomBar = {
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp
+                            ) {
+                                NavigationBarItem(
+                                    selected = activePhoneTab == PhoneTab.LIBRARY,
+                                    onClick = {
+                                        if (activePhoneTab == PhoneTab.LIBRARY) {
+                                            onOpenFolder("")
+                                        } else {
+                                            activePhoneTab = PhoneTab.LIBRARY
+                                        }
+                                    },
+                                    icon = { Icon(Icons.Default.Folder, contentDescription = null) },
+                                    label = { Text(PhoneTab.LIBRARY.label) }
+                                )
+
+                                NavigationBarItem(
+                                    selected = activePhoneTab == PhoneTab.TASKS,
+                                    onClick = { activePhoneTab = PhoneTab.TASKS },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                if (openTaskCount > 0) {
+                                                    Badge {
+                                                        Text(
+                                                            text = if (openTaskCount > 99) "99+" else "$openTaskCount"
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        ) {
+                                            Icon(Icons.Default.TaskAlt, contentDescription = null)
+                                        }
+                                    },
+                                    label = { Text(PhoneTab.TASKS.label) }
+                                )
+
+                                NavigationBarItem(
+                                    selected = activePhoneTab == PhoneTab.PINNED,
+                                    onClick = { activePhoneTab = PhoneTab.PINNED },
+                                    icon = { Icon(Icons.Default.Star, contentDescription = null) },
+                                    label = { Text(PhoneTab.PINNED.label) }
+                                )
+
+                                NavigationBarItem(
+                                    selected = activePhoneTab == PhoneTab.TOOLS,
+                                    onClick = { activePhoneTab = PhoneTab.TOOLS },
+                                    icon = { Icon(Icons.Default.Bolt, contentDescription = null) },
+                                    label = { Text(PhoneTab.TOOLS.label) }
+                                )
+                            }
+                        }
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = innerPadding.calculateBottomPadding())
+                        ) {
+                            when (activePhoneTab) {
+                                PhoneTab.LIBRARY -> {
+                                    LibraryScreen(
+                                        documents = documents,
+                                        isSyncing = isSyncing,
+                                        syncStatusMessage = syncStatusMessage,
+                                        syncGeneration = syncGeneration,
+                                        currentFolderId = currentFolderId,
+                                        blobStore = blobStore,
+                                        isFoldable = false,
+                                        hasSideRail = false,
+                                        pinnedOnlyMode = false,
+                                        isAuthenticated = isAuthenticated,
+                                        isBackEnabled = selectedDocument == null,
+                                        focusSearchTrigger = focusSearchTrigger,
+                                        gridStates = gridStates,
+                                        listStates = listStates,
+                                        externalSearchQuery = searchQuery,
+                                        onExternalSearchQueryChange = { searchQuery = it },
+                                        externalFilter = if (selectedFilter == DocumentFilter.PINNED) DocumentFilter.ALL else selectedFilter,
+                                        onExternalFilterChange = { selectedFilter = it },
+                                        externalSortMode = sortMode,
+                                        onExternalSortModeChange = { sortMode = it },
+                                        externalViewMode = viewMode,
+                                        onExternalViewModeChange = ::updateViewMode,
+                                        onGoHome = ::goHome,
+                                        onOpenDocument = { onSelectDocument(it) },
+                                        onOpenFolder = onOpenFolder,
+                                        onSyncNow = onSyncNow,
+                                        onPairAccount = onPairAccount,
+                                        onQuickCapture = onQuickCapture,
+                                        onOpenWebClipper = onOpenWebClipper,
+                                        onOpenConverter = onOpenConverter,
+                                        onOptimizeDocument = onOptimizeDocument,
+                                        onOpenSettings = onOpenSettings,
+                                        onOpenMeetingRecorder = onOpenMeetingRecorder,
+                                        onTogglePin = onTogglePin,
+                                        onRenameDocument = onRenameDocument,
+                                        onDeleteDocument = onDeleteDocument,
+                                        onDeleteDocuments = onDeleteDocuments,
+                                        onRestoreDocument = onRestoreDocument,
+                                        onCreateFolder = onCreateFolder,
+                                        onMoveDocuments = onMoveDocuments,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                PhoneTab.TASKS -> {
+                                    TasksScreen(
+                                        tasks = tasks,
+                                        documents = documents,
+                                        isScanning = isScanningTasks,
+                                        hasSideRail = false,
+                                        onAddTask = onAddTask,
+                                        onToggleTask = onToggleTask,
+                                        onDeleteTask = onDeleteTask,
+                                        onRestoreTask = onRestoreTask,
+                                        onMarkAllOpenComplete = onMarkAllTasksComplete,
+                                        onRestoreTasks = onRestoreTasks,
+                                        onScanNotebooks = onScanNotebooksForTasks,
+                                        onSyncTasksNotebook = onSyncTasksNotebook,
+                                        onOpenDocumentAtPage = onOpenDocumentAtPage,
+                                        onEditTask = onEditTask,
+                                        tasksNotebookSyncEnabled = tasksNotebookSyncEnabled,
+                                        onToggleTasksNotebookSync = onToggleTasksNotebookSync,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                PhoneTab.PINNED -> {
+                                    LibraryScreen(
+                                        documents = documents,
+                                        isSyncing = isSyncing,
+                                        syncStatusMessage = syncStatusMessage,
+                                        syncGeneration = syncGeneration,
+                                        currentFolderId = "",
+                                        blobStore = blobStore,
+                                        isFoldable = false,
+                                        hasSideRail = false,
+                                        pinnedOnlyMode = true,
+                                        isAuthenticated = isAuthenticated,
+                                        isBackEnabled = false,
+                                        gridStates = gridStates,
+                                        listStates = listStates,
+                                        externalSortMode = sortMode,
+                                        onExternalSortModeChange = { sortMode = it },
+                                        externalViewMode = viewMode,
+                                        onExternalViewModeChange = ::updateViewMode,
+                                        onOpenDocument = { onSelectDocument(it) },
+                                        onOpenFolder = { folderId ->
+                                            activePhoneTab = PhoneTab.LIBRARY
+                                            onOpenFolder(folderId)
+                                        },
+                                        onSyncNow = onSyncNow,
+                                        onQuickCapture = onQuickCapture,
+                                        onOpenWebClipper = onOpenWebClipper,
+                                        onOpenConverter = onOpenConverter,
+                                        onOptimizeDocument = onOptimizeDocument,
+                                        onOpenSettings = onOpenSettings,
+                                        onOpenMeetingRecorder = onOpenMeetingRecorder,
+                                        onTogglePin = onTogglePin,
+                                        onRenameDocument = onRenameDocument,
+                                        onDeleteDocument = onDeleteDocument,
+                                        onDeleteDocuments = onDeleteDocuments,
+                                        onRestoreDocument = onRestoreDocument,
+                                        onCreateFolder = onCreateFolder,
+                                        onMoveDocuments = onMoveDocuments,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                PhoneTab.TOOLS -> {
+                                    ToolsScreen(
+                                        isAuthenticated = isAuthenticated,
+                                        isSyncing = isSyncing,
+                                        syncStatusMessage = syncStatusMessage,
+                                        documentCount = activeDocCount,
+                                        openTaskCount = openTaskCount,
+                                        availableUpdateVersion = availableUpdateVersion,
+                                        onQuickCapture = onQuickCapture,
+                                        onOpenWebClipper = onOpenWebClipper,
+                                        onOpenMeetingRecorder = onOpenMeetingRecorder,
+                                        onOpenConverter = onOpenConverter,
+                                        onScanNotebooksForTasks = {
+                                            onScanNotebooksForTasks()
+                                            activePhoneTab = PhoneTab.TASKS
+                                        },
+                                        onSyncNow = onSyncNow,
+                                        onCheckForUpdate = onCheckForUpdate,
+                                        onOpenSettings = onOpenSettings,
+                                        onPairAccount = onPairAccount,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -387,6 +649,8 @@ private fun FoldableSideMenu(
     isMinimized: Boolean,
     isSyncing: Boolean,
     documents: List<DocumentItem>,
+    openTaskCount: Int,
+    isTasksActive: Boolean,
     currentFolderId: String,
     selectedDocument: DocumentItem?,
     selectedFilter: DocumentFilter,
@@ -394,10 +658,12 @@ private fun FoldableSideMenu(
     onToggleMinimized: () -> Unit,
     onGoHome: () -> Unit,
     onBackToLibrary: () -> Unit,
+    onTasksClick: () -> Unit,
     onSearchClick: () -> Unit,
     onPinnedClick: () -> Unit,
     onOpenMeetingRecorder: () -> Unit,
     onQuickCapture: () -> Unit,
+    onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onSyncNow: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -437,17 +703,17 @@ private fun FoldableSideMenu(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // 1. Brand Home Button (Logo always locked at leading 48dp center)
+            // 1. Brand Home Button
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(48.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .clickable(onClick = onGoHome),
                 contentAlignment = Alignment.CenterStart
             ) {
                 Box(
-                    modifier = Modifier.size(width = 48.dp, height = 44.dp),
+                    modifier = Modifier.size(width = 48.dp, height = 48.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
@@ -460,10 +726,7 @@ private fun FoldableSideMenu(
                 }
                 Text(
                     text = "Un-remarkable",
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.2).sp
-                    ),
+                    style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     softWrap = false,
@@ -476,7 +739,7 @@ private fun FoldableSideMenu(
                 )
             }
 
-            // 2. Collapse / Expand Side Menu Toggle (stays at exact same X/Y in both modes)
+            // 2. Collapse / Expand Side Menu Toggle
             SideMenuItem(
                 icon = if (isMinimized) Icons.AutoMirrored.Filled.ViewSidebar else Icons.AutoMirrored.Filled.MenuOpen,
                 label = if (isMinimized) "Expand Menu" else "Minimize Menu",
@@ -492,6 +755,7 @@ private fun FoldableSideMenu(
 
             // 3. Core Workspace Navigation
             val isLibraryActive = selectedDocument == null &&
+                !isTasksActive &&
                 selectedFilter != DocumentFilter.PINNED &&
                 searchQuery.isBlank()
 
@@ -504,9 +768,18 @@ private fun FoldableSideMenu(
             )
 
             SideMenuItem(
+                icon = Icons.Default.TaskAlt,
+                label = if (openTaskCount > 0) "Tasks ($openTaskCount)" else "Tasks",
+                selected = isTasksActive,
+                expandAlpha = expandAlpha,
+                badgeCount = openTaskCount,
+                onClick = onTasksClick
+            )
+
+            SideMenuItem(
                 icon = Icons.Default.Search,
                 label = "Search",
-                selected = selectedDocument == null && searchQuery.isNotBlank(),
+                selected = selectedDocument == null && !isTasksActive && searchQuery.isNotBlank(),
                 expandAlpha = expandAlpha,
                 onClick = onSearchClick
             )
@@ -514,7 +787,7 @@ private fun FoldableSideMenu(
             SideMenuItem(
                 icon = Icons.Default.Star,
                 label = "Pinned",
-                selected = selectedDocument == null && selectedFilter == DocumentFilter.PINNED,
+                selected = selectedDocument == null && !isTasksActive && selectedFilter == DocumentFilter.PINNED,
                 expandAlpha = expandAlpha,
                 onClick = onPinnedClick
             )
@@ -542,6 +815,14 @@ private fun FoldableSideMenu(
             )
 
             SideMenuItem(
+                icon = Icons.Default.Language,
+                label = "Save Web Page",
+                selected = false,
+                expandAlpha = expandAlpha,
+                onClick = onOpenWebClipper
+            )
+
+            SideMenuItem(
                 icon = Icons.Default.FlashOn,
                 label = "Optimize File",
                 selected = false,
@@ -558,9 +839,8 @@ private fun FoldableSideMenu(
                 Text(
                     text = "IN THIS FOLDER",
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.7.sp,
-                        fontSize = 10.sp
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.7.sp
                     ),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -582,7 +862,7 @@ private fun FoldableSideMenu(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(36.dp)
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(
                                     if (isCurrent) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent
@@ -624,17 +904,16 @@ private fun FoldableSideMenu(
                 )
             }
 
-            // Sync Item (shows spinner when actively syncing)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(42.dp)
+                    .height(48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable(enabled = !isSyncing, onClick = onSyncNow),
                 contentAlignment = Alignment.CenterStart
             ) {
                 Box(
-                    modifier = Modifier.size(width = 48.dp, height = 42.dp),
+                    modifier = Modifier.size(width = 48.dp, height = 48.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (isSyncing) {
@@ -684,6 +963,7 @@ private fun SideMenuItem(
     label: String,
     selected: Boolean,
     expandAlpha: Float,
+    badgeCount: Int = 0,
     onClick: () -> Unit
 ) {
     val bgColor = if (selected) {
@@ -700,22 +980,42 @@ private fun SideMenuItem(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bgColor)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
-            modifier = Modifier.size(width = 48.dp, height = 42.dp),
+            modifier = Modifier.size(width = 48.dp, height = 48.dp),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = contentColor,
-                modifier = Modifier.size(20.dp)
-            )
+            if (badgeCount > 0) {
+                BadgedBox(
+                    badge = {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.tertiary)
+                        )
+                    }
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = contentColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = contentColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
         Text(
             text = label,

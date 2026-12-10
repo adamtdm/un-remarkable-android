@@ -18,25 +18,51 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.unremarkable.android.render.AndroidDocumentOptimizer
+import com.unremarkable.android.render.CoverThumbnailCache
 import com.unremarkable.android.storage.AndroidTokenStorage
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
 import com.unremarkable.android.storage.PersistentDocumentRepository
+import com.unremarkable.android.storage.TaskExtractor
+import com.unremarkable.android.storage.TaskItem
+import com.unremarkable.android.storage.TaskRepository
+import com.unremarkable.android.storage.TestDataSeeder
 import com.unremarkable.android.storage.ThemeMode
 import com.unremarkable.android.ui.components.AdaptiveScaffold
 import com.unremarkable.android.ui.components.ConverterSheet
+import com.unremarkable.android.ui.components.FOLDABLE_BREAKPOINT_DP
 import com.unremarkable.android.ui.components.MeetingRecorderDialog
 import com.unremarkable.android.ui.components.QuickCaptureDialog
+import com.unremarkable.android.ui.components.WebClipperSheet
+import com.unremarkable.android.ui.screens.ColumnRulesWorkspace
 import com.unremarkable.android.ui.screens.OnboardingScreen
+import com.unremarkable.android.ui.screens.ReaderScreen
 import com.unremarkable.android.ui.screens.SettingsScreen
 import com.unremarkable.android.ui.theme.UnremarkableTheme
+import com.unremarkable.android.update.AppUpdater
+import com.unremarkable.android.update.InstallLaunchResult
+import com.unremarkable.android.update.RemoteReleaseInfo
+import com.unremarkable.android.update.UpdateCheckResult
+import com.unremarkable.android.web.WebPageParser
+import com.unremarkable.android.web.WebPagePdfConverter
 import com.unremarkable.core.cloud.AuthManager
 import com.unremarkable.core.cloud.FileBlobStore
 import com.unremarkable.core.cloud.RMCloudClient
@@ -52,6 +78,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity() {
 
@@ -59,12 +86,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var authManager: AuthManager
     private lateinit var appSettings: AppSettings
     private lateinit var repository: PersistentDocumentRepository
+    private lateinit var taskRepository: TaskRepository
     private lateinit var blobStore: FileBlobStore
     private lateinit var annotationStore: AnnotationStore
     private lateinit var cloudClient: RMCloudClient
     private lateinit var syncEngine: SyncEngine
     private var onImmediateSyncAction: (() -> Unit)? = null
-    private var onDocumentsRefreshed: (() -> Unit)? = null
 
     private var pendingShareIntent by mutableStateOf<Intent?>(null)
 
@@ -75,42 +102,11 @@ class MainActivity : ComponentActivity() {
         authManager = AuthManager(storage = tokenStorage)
         appSettings = AppSettings(applicationContext)
         repository = PersistentDocumentRepository(applicationContext)
+        taskRepository = TaskRepository(applicationContext)
         blobStore = FileBlobStore(File(filesDir, "blobs"))
         annotationStore = AnnotationStore(File(filesDir, "annotations"))
         cloudClient = RMCloudClient(auth = authManager)
         syncEngine = SyncEngine(client = cloudClient, blobStore = blobStore, repository = repository)
-
-        // Asynchronously check cached documents and backfill lastOpenedPage without blocking main UI thread
-        lifecycleScope.launch(Dispatchers.IO) {
-            val existingDocs = repository.getAllDocuments()
-            if (existingDocs.any { !it.isFolder && !it.localOnly && it.subfiles.isEmpty() }) {
-                repository.saveRoot("", 0L)
-            }
-            var updatedAny = false
-            for (doc in existingDocs) {
-                if (!doc.isFolder && doc.lastOpenedPage == 0) {
-                    val metaHash = doc.subfiles.entries.firstOrNull { it.key.endsWith(".metadata") }?.value
-                    val cachedMeta = metaHash?.let { blobStore.getBlob(it) }
-                    if (cachedMeta != null) {
-                        val contentHash = doc.subfiles.entries.firstOrNull { it.key.endsWith(".content") }?.value
-                        val cachedContent = contentHash?.let { blobStore.getBlob(it) }
-                        val meta = com.unremarkable.core.model.DocumentMetadata.parseFromRaw(
-                            String(cachedMeta, java.nio.charset.StandardCharsets.UTF_8),
-                            cachedContent?.let { String(it, java.nio.charset.StandardCharsets.UTF_8) }
-                        )
-                        if (meta.lastOpenedPage > 0) {
-                            repository.updateLastOpenedPage(doc.id, meta.lastOpenedPage)
-                            updatedAny = true
-                        }
-                    }
-                }
-            }
-            if (updatedAny) {
-                withContext(Dispatchers.Main) {
-                    onDocumentsRefreshed?.invoke()
-                }
-            }
-        }
 
         if (savedInstanceState == null) {
             pendingShareIntent = intent
@@ -118,30 +114,266 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             var themeModeState by remember { mutableStateOf(appSettings.themeMode) }
+            var experimentalMacUiState by remember { mutableStateOf(appSettings.experimentalMacUi) }
+            var accentPresetState by remember { mutableStateOf(appSettings.accentColorPreset) }
+            var customAccentHexState by remember { mutableStateOf(appSettings.customAccentHex) }
+            var defaultReadingModeState by remember { mutableStateOf(appSettings.defaultReadingMode) }
+            var tasksNotebookSyncEnabledState by remember { mutableStateOf(appSettings.tasksNotebookSyncEnabled) }
             val isDarkTheme = when (themeModeState) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.DARK -> true
                 ThemeMode.LIGHT -> false
             }
 
-            UnremarkableTheme(darkTheme = isDarkTheme) {
-                var documents by remember { mutableStateOf(repository.getAllDocuments()) }
+            UnremarkableTheme(
+                darkTheme = isDarkTheme,
+                accentPreset = accentPresetState,
+                customAccentHex = customAccentHexState
+            ) {
+                val installedVersionName = remember { AppUpdater.getInstalledVersion(this@MainActivity).second }
+                var availableUpdate by remember { mutableStateOf<RemoteReleaseInfo?>(null) }
+                var isCheckingUpdate by remember { mutableStateOf(false) }
+                var isDownloadingUpdate by remember { mutableStateOf(false) }
+                var updateDownloadProgress by remember { mutableFloatStateOf(0f) }
+                var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+                var showUpdateDialog by remember { mutableStateOf(false) }
 
-                DisposableEffect(Unit) {
-                    onDocumentsRefreshed = {
-                        documents = repository.getAllDocuments()
-                    }
-                    onDispose {
-                        onDocumentsRefreshed = null
+                fun checkForAppUpdate(silent: Boolean = false, openDialogIfAvailable: Boolean = false) {
+                    if (isCheckingUpdate || isDownloadingUpdate) return
+                    lifecycleScope.launch {
+                        isCheckingUpdate = true
+                        if (!silent) updateStatusMessage = "Checking for updates..."
+                        val result = AppUpdater.checkForUpdate(this@MainActivity)
+                        isCheckingUpdate = false
+                        when (result) {
+                            is UpdateCheckResult.UpdateAvailable -> {
+                                availableUpdate = result.release
+                                updateStatusMessage = if (result.isNewBuildOfSameVersion) {
+                                    "Newer build available (v${result.release.versionName})."
+                                } else {
+                                    result.release.notes.ifBlank { "Version ${result.release.versionName} is ready to install." }
+                                }
+                                if (openDialogIfAvailable) {
+                                    showUpdateDialog = true
+                                }
+                            }
+                            is UpdateCheckResult.UpToDate -> {
+                                availableUpdate = null
+                                updateStatusMessage = "You're on the latest version (v${result.currentVersionName})."
+                                if (!silent) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Un-remarkable is up to date (v${result.currentVersionName})",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                            is UpdateCheckResult.Error -> {
+                                if (!silent) {
+                                    updateStatusMessage = result.message
+                                    Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
                     }
                 }
+
+                fun downloadAndInstallAppUpdate() {
+                    val release = availableUpdate ?: return
+                    if (isDownloadingUpdate) return
+                    lifecycleScope.launch {
+                        isDownloadingUpdate = true
+                        updateDownloadProgress = 0f
+                        updateStatusMessage = "Starting download..."
+                        try {
+                            val apkFile = AppUpdater.downloadUpdateApk(
+                                context = this@MainActivity,
+                                release = release,
+                                onProgress = { progress, label ->
+                                    lifecycleScope.launch(Dispatchers.Main) {
+                                        if (isDownloadingUpdate) {
+                                            updateDownloadProgress = progress
+                                            updateStatusMessage = label
+                                        }
+                                    }
+                                }
+                            )
+                            isDownloadingUpdate = false
+                            updateStatusMessage = "Ready to install v${release.versionName}"
+                            when (val launch = AppUpdater.launchInstaller(this@MainActivity, apkFile)) {
+                                is InstallLaunchResult.LaunchedInstaller -> {
+                                    showUpdateDialog = false
+                                }
+                                is InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                                    updateStatusMessage = "Enable 'Allow from this source', then tap Install again."
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Allow Un-remarkable to install updates, then return and tap Install again",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                is InstallLaunchResult.Error -> {
+                                    updateStatusMessage = launch.message
+                                    Toast.makeText(this@MainActivity, launch.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        } catch (e: Exception) {
+                            isDownloadingUpdate = false
+                            val msg = e.message ?: "Update download failed"
+                            updateStatusMessage = msg
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                var documents by remember { mutableStateOf(repository.getAllDocuments()) }
+                var tasks by remember { mutableStateOf(taskRepository.getAllTasks()) }
+                var isScanningTasks by remember { mutableStateOf(false) }
+                var isPopulatingTestData by remember { mutableStateOf(false) }
                 var selectedDocument by remember { mutableStateOf<DocumentItem?>(null) }
+                var selectedDocumentInitialPage by remember { mutableStateOf<Int?>(null) }
                 var currentFolderId by remember { mutableStateOf("") }
                 var isSyncing by remember { mutableStateOf(false) }
                 var syncStatusMessage by remember { mutableStateOf("") }
                 var syncGeneration by remember { mutableLongStateOf(repository.getLocalGeneration()) }
+                var cachedBlobSizeBytes by remember { mutableLongStateOf(0L) }
+                var cachedBlobCount by remember { mutableIntStateOf(0) }
+                var cacheVersion by remember { mutableIntStateOf(0) }
+
+                fun syncTasksFromTasksNotebook(
+                    showFeedback: Boolean = false,
+                    syncCloudFirst: Boolean = false
+                ) {
+                    if (isScanningTasks || isSyncing) return
+                    lifecycleScope.launch {
+                        isScanningTasks = true
+                        var statusToast = ""
+                        var downloadedAnyBlobs = false
+                        try {
+                            if (syncCloudFirst && authManager.isAuthenticated) {
+                                isSyncing = true
+                                val syncRes = try {
+                                    syncEngine.sync()
+                                } finally {
+                                    isSyncing = false
+                                }
+                                if (syncRes is SyncResult.Success || syncRes is SyncResult.UpToDate) {
+                                    documents = repository.getAllDocuments()
+                                    syncGeneration = repository.getLocalGeneration()
+                                    if (syncRes is SyncResult.Success) {
+                                        downloadedAnyBlobs = true
+                                    }
+                                }
+                            }
+
+                            val preferTasksNotebook = tasksNotebookSyncEnabledState
+                            var currentDocs = repository.getAllDocuments()
+                            val tasksDoc = if (preferTasksNotebook) {
+                                TaskExtractor.findMainPageTasksNotebook(currentDocs)
+                            } else {
+                                null
+                            }
+
+                            if (tasksDoc != null) {
+                                // Clean up any stale local-only PDF shadow named "Tasks" once the cloud notebook exists
+                                if (!tasksDoc.localOnly) {
+                                    val staleLocalShadows = currentDocs.filter {
+                                        it.id != tasksDoc.id &&
+                                            it.localOnly &&
+                                            !it.isFolder &&
+                                            it.parent.isBlank() &&
+                                            it.visibleName.trim().equals("Tasks", ignoreCase = true)
+                                    }
+                                    if (staleLocalShadows.isNotEmpty()) {
+                                        staleLocalShadows.forEach { repository.removeDocument(it.id) }
+                                        currentDocs = repository.getAllDocuments()
+                                        documents = currentDocs
+                                    }
+                                }
+
+                                // Ensure all .rm page blobs of the "Tasks" notebook are downloaded before parsing
+                                statusToast = withContext(Dispatchers.IO) {
+                                    if (authManager.isAuthenticated) {
+                                        for ((subKey, rmHash) in tasksDoc.subfiles) {
+                                            if (subKey.endsWith(".rm", ignoreCase = true) && !blobStore.hasBlob(rmHash)) {
+                                                runCatching {
+                                                    val fetched = cloudClient.getBlob(rmHash, subKey)
+                                                    blobStore.putBlob(rmHash, fetched)
+                                                    downloadedAnyBlobs = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    val extracted = TaskExtractor.extractFromDocuments(
+                                        documents = currentDocs,
+                                        blobStore = blobStore,
+                                        now = System.currentTimeMillis(),
+                                        preferTasksNotebook = true
+                                    )
+                                    val (addedCount, completedCount) = taskRepository.reconcileTasksFromNotebook(extracted)
+                                    when {
+                                        addedCount > 0 && completedCount > 0 ->
+                                            "Synced 'Tasks': +$addedCount new, $completedCount completed"
+                                        addedCount > 0 ->
+                                            "Synced $addedCount new ${if (addedCount == 1) "task" else "tasks"} from 'Tasks' notebook"
+                                        completedCount > 0 ->
+                                            "Marked $completedCount ${if (completedCount == 1) "task" else "tasks"} complete from 'Tasks' notebook"
+                                        extracted.isNotEmpty() ->
+                                            "Tasks up to date (${extracted.size} in 'Tasks' notebook)"
+                                        else ->
+                                            "'Tasks' notebook has no open tasks"
+                                    }
+                                }
+                            } else {
+                                // Fall back cleanly to scanning individual synced notebooks
+                                statusToast = withContext(Dispatchers.IO) {
+                                    val extracted = TaskExtractor.extractFromDocuments(
+                                        documents = currentDocs,
+                                        blobStore = blobStore,
+                                        now = System.currentTimeMillis(),
+                                        preferTasksNotebook = preferTasksNotebook
+                                    )
+                                    val addedCount = taskRepository.upsertExtractedTasks(extracted)
+                                    when {
+                                        addedCount > 0 ->
+                                            "Found $addedCount new ${if (addedCount == 1) "task" else "tasks"} in notebooks"
+                                        extracted.isNotEmpty() ->
+                                            "Tasks up to date (${extracted.size} found in notebooks)"
+                                        else ->
+                                            "No tasks found in synced notebooks yet"
+                                    }
+                                }
+                            }
+                            if (downloadedAnyBlobs) {
+                                cacheVersion++
+                            }
+                            tasks = taskRepository.getAllTasks()
+                        } finally {
+                            isScanningTasks = false
+                        }
+                        if (showFeedback && statusToast.isNotEmpty()) {
+                            Toast.makeText(this@MainActivity, statusToast, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+
+                fun scanNotebooksForTasks(showFeedback: Boolean = false) {
+                    syncTasksFromTasksNotebook(showFeedback = showFeedback, syncCloudFirst = showFeedback)
+                }
+
+                fun syncConsolidatedTasksNotebook() {
+                    syncTasksFromTasksNotebook(showFeedback = true, syncCloudFirst = true)
+                }
 
                 var showSettings by remember { mutableStateOf(false) }
+                LaunchedEffect(showSettings, cacheVersion) {
+                    if (showSettings) {
+                        val (sizeBytes, count) = withContext(Dispatchers.IO) {
+                            blobStore.totalSizeBytes() to blobStore.blobCount()
+                        }
+                        cachedBlobSizeBytes = sizeBytes
+                        cachedBlobCount = count
+                    }
+                }
                 var showOnboarding by remember {
                     mutableStateOf(!authManager.isAuthenticated && repository.getAllDocuments().isEmpty())
                 }
@@ -149,18 +381,44 @@ class MainActivity : ComponentActivity() {
                 var pairingError by remember { mutableStateOf<String?>(null) }
 
                 var showQuickCapture by remember { mutableStateOf(false) }
+                var quickCaptureInitialText by remember { mutableStateOf("") }
+                var quickCaptureInitialIsTask by remember { mutableStateOf(true) }
+                var showWebClipper by remember { mutableStateOf(false) }
+                var webClipUrl by remember { mutableStateOf("") }
+                var webClipTitle by remember { mutableStateOf("") }
+                var isWebClipping by remember { mutableStateOf(false) }
+                var webClipProgress by remember { mutableStateOf("") }
+                var webClipError by remember { mutableStateOf<String?>(null) }
                 var showMeetingRecorder by remember { mutableStateOf(false) }
                 var showConverterSheet by remember { mutableStateOf(false) }
                 var converterFileName by remember { mutableStateOf("") }
                 var converterUri by remember { mutableStateOf<Uri?>(null) }
                 var converterSourceFile by remember { mutableStateOf<File?>(null) }
+                var pendingShareUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
                 var isConverting by remember { mutableStateOf(false) }
                 var conversionProgress by remember { mutableStateOf("") }
+
+                fun advancePendingShareQueue() {
+                    val remaining = pendingShareUris
+                    if (remaining.isNotEmpty()) {
+                        val nextUri = remaining.first()
+                        pendingShareUris = remaining.drop(1)
+                        converterSourceFile = null
+                        converterUri = nextUri
+                        converterFileName = queryFileName(nextUri) ?: "Shared Document.pdf"
+                        showConverterSheet = true
+                    } else {
+                        converterUri = null
+                        converterSourceFile = null
+                        showConverterSheet = false
+                    }
+                }
 
                 val documentPickerLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocument()
                 ) { uri ->
                     if (uri != null) {
+                        pendingShareUris = emptyList()
                         converterSourceFile = null
                         converterUri = uri
                         converterFileName = queryFileName(uri) ?: "Selected Document.pdf"
@@ -183,8 +441,20 @@ class MainActivity : ComponentActivity() {
                     lifecycleScope.launch {
                         isSyncing = true
                         syncStatusMessage = "Connecting to reMarkable Cloud..."
+                        val lastProgressEmitMs = AtomicLong(0L)
                         val result = syncEngine.sync { progress ->
-                            syncStatusMessage = progress.message
+                            val nowMs = System.currentTimeMillis()
+                            val isTerminal = progress.stage == "Complete" || (progress.total > 0 && progress.current >= progress.total)
+                            val prevMs = lastProgressEmitMs.get()
+                            if (isTerminal || (nowMs - prevMs >= 100L && lastProgressEmitMs.compareAndSet(prevMs, nowMs))) {
+                                if (isTerminal) lastProgressEmitMs.set(nowMs)
+                                val msg = progress.message
+                                lifecycleScope.launch(Dispatchers.Main) {
+                                    if (isSyncing) {
+                                        syncStatusMessage = msg
+                                    }
+                                }
+                            }
                         }
                         isSyncing = false
                         syncStatusMessage = ""
@@ -193,6 +463,7 @@ class MainActivity : ComponentActivity() {
                                 val updated = repository.getAllDocuments()
                                 documents = updated
                                 syncGeneration = repository.getLocalGeneration()
+                                cacheVersion++
                                 selectedDocument?.let { openDoc ->
                                     selectedDocument = updated.find { it.id == openDoc.id }
                                         ?: updated.find { !it.isFolder && it.visibleName == openDoc.visibleName }
@@ -202,6 +473,7 @@ class MainActivity : ComponentActivity() {
                                     "Synced ${result.syncedDocs} documents",
                                     Toast.LENGTH_SHORT
                                 ).show()
+                                scanNotebooksForTasks(showFeedback = false)
                             }
                             is SyncResult.UpToDate -> {
                                 documents = repository.getAllDocuments()
@@ -209,6 +481,7 @@ class MainActivity : ComponentActivity() {
                                 if (!silentIfUnauthenticated) {
                                     Toast.makeText(this@MainActivity, "Library is up to date", Toast.LENGTH_SHORT).show()
                                 }
+                                scanNotebooksForTasks(showFeedback = false)
                             }
                             is SyncResult.Error -> {
                                 documents = repository.getAllDocuments()
@@ -219,6 +492,37 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(Unit) {
+                    val backfilled = withContext(Dispatchers.IO) {
+                        val existingDocs = repository.getAllDocuments()
+                        if (existingDocs.any { !it.isFolder && !it.localOnly && it.subfiles.isEmpty() }) {
+                            repository.saveRoot("", 0L)
+                        }
+                        var updatedAny = false
+                        for (doc in existingDocs) {
+                            if (!doc.isFolder && doc.lastOpenedPage == 0) {
+                                val metaHash = doc.subfiles.entries.firstOrNull { it.key.endsWith(".metadata") }?.value
+                                val cachedMeta = metaHash?.let { blobStore.getBlob(it) }
+                                if (cachedMeta != null) {
+                                    val contentHash = doc.subfiles.entries.firstOrNull { it.key.endsWith(".content") }?.value
+                                    val cachedContent = contentHash?.let { blobStore.getBlob(it) }
+                                    val meta = com.unremarkable.core.model.DocumentMetadata.parseFromRaw(
+                                        String(cachedMeta, java.nio.charset.StandardCharsets.UTF_8),
+                                        cachedContent?.let { String(it, java.nio.charset.StandardCharsets.UTF_8) }
+                                    )
+                                    if (meta.lastOpenedPage > 0) {
+                                        repository.upsertDocument(doc.copy(lastOpenedPage = meta.lastOpenedPage))
+                                        updatedAny = true
+                                    }
+                                }
+                            }
+                        }
+                        updatedAny
+                    }
+                    if (backfilled) {
+                        documents = repository.getAllDocuments()
+                    }
+                    scanNotebooksForTasks(showFeedback = false)
+                    checkForAppUpdate(silent = true, openDialogIfAvailable = false)
                     if (authManager.isAuthenticated && appSettings.autoSyncOnStart) {
                         runSync(silentIfUnauthenticated = true)
                     }
@@ -227,12 +531,39 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(pendingShareIntent) {
                     val incoming = pendingShareIntent ?: return@LaunchedEffect
                     pendingShareIntent = null
-                    handleIncomingShareIntent(incoming) { uri, name ->
-                        converterSourceFile = null
-                        converterUri = uri
-                        converterFileName = name
-                        showConverterSheet = true
-                    }
+                    handleIncomingShareIntent(
+                        intent = incoming,
+                        onFilesReceived = { uris ->
+                            showOnboarding = false
+                            converterSourceFile = null
+                            val firstUri = uris.first()
+                            converterUri = firstUri
+                            converterFileName = queryFileName(firstUri) ?: "Shared Document.pdf"
+                            pendingShareUris = uris.drop(1)
+                            showConverterSheet = true
+                            if (uris.size > 1) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Queued ${uris.size} shared files for optimization",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onWebUrlReceived = { url, title ->
+                            showOnboarding = false
+                            webClipUrl = url
+                            webClipTitle = title
+                            webClipError = null
+                            webClipProgress = ""
+                            showWebClipper = true
+                        },
+                        onPlainTextReceived = { sharedText ->
+                            showOnboarding = false
+                            quickCaptureInitialText = sharedText
+                            quickCaptureInitialIsTask = false
+                            showQuickCapture = true
+                        }
+                    )
                 }
 
                 var pageSyncJob by remember { mutableStateOf<Job?>(null) }
@@ -349,36 +680,373 @@ class MainActivity : ComponentActivity() {
                                 onSkip = { showOnboarding = false }
                             )
                         } else {
+                            val optimizeDocAction: (DocumentItem) -> Unit = { doc ->
+                                val pdfEntry = doc.subfiles.entries.firstOrNull {
+                                    it.key.endsWith(".pdf", ignoreCase = true)
+                                }
+                                val cachedPdf = pdfEntry?.value
+                                    ?.takeIf { blobStore.hasBlob(it) }
+                                    ?.let { blobStore.getBlobFile(it) }
+                                pendingShareUris = emptyList()
+                                converterUri = null
+                                converterSourceFile = cachedPdf
+                                converterFileName = if (cachedPdf != null) "${doc.visibleName}.pdf" else ""
+                                showConverterSheet = true
+                            }
+                            val openQuickCaptureAction: () -> Unit = {
+                                quickCaptureInitialText = ""
+                                quickCaptureInitialIsTask = true
+                                showQuickCapture = true
+                            }
+                            val openWebClipperAction: () -> Unit = {
+                                webClipUrl = ""
+                                webClipTitle = ""
+                                webClipError = null
+                                webClipProgress = ""
+                                showWebClipper = true
+                            }
+                            val openConverterAction: () -> Unit = {
+                                pendingShareUris = emptyList()
+                                converterUri = null
+                                converterSourceFile = null
+                                converterFileName = ""
+                                showConverterSheet = true
+                            }
+                            val checkUpdateAction: () -> Unit = {
+                                if (availableUpdate != null) {
+                                    showUpdateDialog = true
+                                } else {
+                                    checkForAppUpdate(silent = false, openDialogIfAvailable = true)
+                                }
+                            }
+                            val editTaskAction: (String, String) -> Unit = { id, text ->
+                                taskRepository.editTask(id, text)
+                                tasks = taskRepository.getAllTasks()
+                            }
+                            val toggleTasksNotebookSyncAction: (Boolean) -> Unit = { enabled ->
+                                appSettings.tasksNotebookSyncEnabled = enabled
+                                tasksNotebookSyncEnabledState = enabled
+                            }
+                            val togglePinAction: (DocumentItem) -> Unit = { doc ->
+                                val newPinned = !doc.pinned
+                                repository.setDocumentPinned(doc.id, newPinned)
+                                documents = repository.getAllDocuments()
+                                if (selectedDocument?.id == doc.id) {
+                                    selectedDocument = selectedDocument?.copy(pinned = newPinned)
+                                }
+                                if (authManager.isAuthenticated && !doc.isDemoSeed) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val ok = syncEngine.pinRemoteDocument(doc.id, newPinned)
+                                        if (ok) {
+                                            withContext(Dispatchers.Main) {
+                                                documents = repository.getAllDocuments()
+                                                syncGeneration = repository.getLocalGeneration()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val renameDocAction: (DocumentItem, String) -> Unit = { doc, newName ->
+                                val clean = newName.trim()
+                                if (clean.isNotEmpty()) {
+                                    repository.renameDocument(doc.id, clean)
+                                    documents = repository.getAllDocuments()
+                                    if (selectedDocument?.id == doc.id) {
+                                        selectedDocument = selectedDocument?.copy(visibleName = clean)
+                                    }
+                                    if (authManager.isAuthenticated && !doc.isDemoSeed) {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            val ok = syncEngine.renameRemoteDocument(doc.id, clean)
+                                            if (ok) {
+                                                withContext(Dispatchers.Main) {
+                                                    documents = repository.getAllDocuments()
+                                                    syncGeneration = repository.getLocalGeneration()
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val moveDocsAction: (List<String>, String) -> Unit = { docIds, destParentId ->
+                                if (docIds.isNotEmpty()) {
+                                    repository.moveDocuments(docIds, destParentId)
+                                    documents = repository.getAllDocuments()
+                                    if (authManager.isAuthenticated) {
+                                        val remoteMoves = docIds
+                                            .filterNot { it.startsWith(DocumentItem.DEMO_SEED_ID_PREFIX) }
+                                            .map { it to destParentId }
+                                        if (remoteMoves.isNotEmpty()) {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val ok = syncEngine.moveRemoteDocuments(remoteMoves)
+                                                if (ok) {
+                                                    withContext(Dispatchers.Main) {
+                                                        documents = repository.getAllDocuments()
+                                                        syncGeneration = repository.getLocalGeneration()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val createFolderAction: (String, String) -> Unit = { name, parentId ->
+                                val folder = repository.createLocalFolder(name, parentId)
+                                documents = repository.getAllDocuments()
+                                if (authManager.isAuthenticated) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val ok = syncEngine.pushFolderCreation(folder)
+                                        if (ok) {
+                                            withContext(Dispatchers.Main) {
+                                                documents = repository.getAllDocuments()
+                                                syncGeneration = repository.getLocalGeneration()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val deleteDocAction: (DocumentItem) -> Unit = { doc ->
+                                repository.markDocumentDeleted(doc.id)
+                                documents = repository.getAllDocuments()
+                                if (selectedDocument?.id == doc.id) {
+                                    selectedDocument = null
+                                }
+                                if (authManager.isAuthenticated && !doc.isDemoSeed) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val ok = syncEngine.moveRemoteDocuments(listOf(doc.id to "trash"))
+                                        if (ok) {
+                                            withContext(Dispatchers.Main) {
+                                                documents = repository.getAllDocuments()
+                                                syncGeneration = repository.getLocalGeneration()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val deleteDocsAction: (List<DocumentItem>) -> Unit = { docsToDelete ->
+                                val ids = docsToDelete.map { it.id }
+                                if (ids.isNotEmpty()) {
+                                    repository.markDocumentsDeleted(ids)
+                                    documents = repository.getAllDocuments()
+                                    if (selectedDocument?.id in ids) {
+                                        selectedDocument = null
+                                    }
+                                    if (authManager.isAuthenticated) {
+                                        val remoteMoves = docsToDelete
+                                            .filterNot { it.isDemoSeed }
+                                            .map { it.id to "trash" }
+                                        if (remoteMoves.isNotEmpty()) {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val ok = syncEngine.moveRemoteDocuments(remoteMoves)
+                                                if (ok) {
+                                                    withContext(Dispatchers.Main) {
+                                                        documents = repository.getAllDocuments()
+                                                        syncGeneration = repository.getLocalGeneration()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val restoreDocAction: (DocumentItem) -> Unit = { doc ->
+                                repository.restoreDocument(doc.id)
+                                documents = repository.getAllDocuments()
+                                if (authManager.isAuthenticated && !doc.isDemoSeed) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val ok = syncEngine.moveRemoteDocuments(listOf(doc.id to doc.parent))
+                                        if (ok) {
+                                            withContext(Dispatchers.Main) {
+                                                documents = repository.getAllDocuments()
+                                                syncGeneration = repository.getLocalGeneration()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (experimentalMacUiState) {
+                                val openDoc = selectedDocument
+                                if (openDoc != null) {
+                                    val isFoldableWidth = LocalConfiguration.current.screenWidthDp >= FOLDABLE_BREAKPOINT_DP
+                                    ReaderScreen(
+                                        document = openDoc,
+                                        allDocuments = documents,
+                                        blobStore = blobStore,
+                                        annotationStore = annotationStore,
+                                        appSettings = appSettings,
+                                        cloudClient = cloudClient,
+                                        isFoldable = isFoldableWidth,
+                                        isFullscreen = false,
+                                        isBackEnabled = true,
+                                        initialPageOverride = selectedDocumentInitialPage,
+                                        onSelectDocument = { nextDoc ->
+                                            selectedDocumentInitialPage = null
+                                            selectedDocument = nextDoc
+                                        },
+                                        onOpenMeetingRecorder = { showMeetingRecorder = true },
+                                        onOptimizeCurrentPdf = { file, name ->
+                                            pendingShareUris = emptyList()
+                                            converterUri = null
+                                            converterSourceFile = file
+                                            converterFileName = name
+                                            showConverterSheet = true
+                                        },
+                                        onPageChanged = { docId, pageIndex ->
+                                            handlePageChanged(docId, pageIndex, immediate = false)
+                                        },
+                                        onBack = {
+                                            handlePageChanged(openDoc.id, openDoc.lastOpenedPage, immediate = true)
+                                            selectedDocumentInitialPage = null
+                                            selectedDocument = null
+                                        }
+                                    )
+                                } else {
+                                    ColumnRulesWorkspace(
+                                        darkTheme = isDarkTheme,
+                                        accentPreset = accentPresetState,
+                                        customAccentHex = customAccentHexState,
+                                        documents = documents,
+                                        tasks = tasks,
+                                        isAuthenticated = authManager.isAuthenticated,
+                                        isSyncing = isSyncing,
+                                        isScanningTasks = isScanningTasks,
+                                        syncStatusMessage = syncStatusMessage,
+                                        syncGeneration = syncGeneration,
+                                        currentFolderId = currentFolderId,
+                                        availableUpdate = availableUpdate,
+                                        blobStore = blobStore,
+                                        onOpenFolder = { currentFolderId = it },
+                                        onOpenDocument = { doc ->
+                                            selectedDocumentInitialPage = null
+                                            selectedDocument = doc
+                                        },
+                                        onOpenDocumentAtPage = { doc, pageIdx ->
+                                            selectedDocumentInitialPage = pageIdx
+                                            selectedDocument = doc
+                                        },
+                                        onSyncNow = { runSync() },
+                                        onPairAccount = { showOnboarding = true },
+                                        onQuickCapture = openQuickCaptureAction,
+                                        onOpenWebClipper = openWebClipperAction,
+                                        onOpenMeetingRecorder = { showMeetingRecorder = true },
+                                        onOpenConverter = openConverterAction,
+                                        onOptimizeDocument = optimizeDocAction,
+                                        onOpenSettings = { showSettings = true },
+                                        onCheckForUpdate = checkUpdateAction,
+                                        onAddTask = { text ->
+                                            taskRepository.addQuickTask(text)
+                                            tasks = taskRepository.getAllTasks()
+                                        },
+                                        onToggleTask = { item, completed ->
+                                            taskRepository.setTaskCompleted(item.id, completed)
+                                            tasks = taskRepository.getAllTasks()
+                                        },
+                                        onDeleteTask = { item ->
+                                            taskRepository.deleteTask(item.id)
+                                            tasks = taskRepository.getAllTasks()
+                                        },
+                                        onRestoreTask = { item ->
+                                            taskRepository.restoreTask(item)
+                                            tasks = taskRepository.getAllTasks()
+                                        },
+                                        onMarkAllTasksComplete = {
+                                            val changed = taskRepository.markAllOpenCompleted()
+                                            tasks = taskRepository.getAllTasks()
+                                            changed
+                                        },
+                                        onRestoreTasks = { restored ->
+                                            taskRepository.restoreTasks(restored)
+                                            tasks = taskRepository.getAllTasks()
+                                        },
+                                        onScanNotebooksForTasks = {
+                                            scanNotebooksForTasks(showFeedback = true)
+                                        },
+                                        onSyncTasksNotebook = {
+                                            syncConsolidatedTasksNotebook()
+                                        },
+                                        onEditTask = editTaskAction,
+                                        tasksNotebookSyncEnabled = tasksNotebookSyncEnabledState,
+                                        onToggleTasksNotebookSync = toggleTasksNotebookSyncAction,
+                                        onTogglePin = togglePinAction,
+                                        onRenameDocument = renameDocAction,
+                                        onDeleteDocument = deleteDocAction,
+                                        onRestoreDocument = restoreDocAction,
+                                        onCreateFolder = createFolderAction,
+                                        onMoveDocuments = moveDocsAction
+                                    )
+                                }
+                            } else {
                             AdaptiveScaffold(
                                 documents = documents,
+                                tasks = tasks,
+                                isAuthenticated = authManager.isAuthenticated,
                                 isSyncing = isSyncing,
+                                isScanningTasks = isScanningTasks,
                                 syncStatusMessage = syncStatusMessage,
                                 syncGeneration = syncGeneration,
                                 currentFolderId = currentFolderId,
                                 onOpenFolder = { currentFolderId = it },
                                 onSyncNow = { runSync() },
-                                onQuickCapture = { showQuickCapture = true },
-                                onOpenConverter = {
-                                    converterUri = null
-                                    converterSourceFile = null
-                                    converterFileName = ""
-                                    showConverterSheet = true
-                                },
+                                onPairAccount = { showOnboarding = true },
+                                onQuickCapture = openQuickCaptureAction,
+                                onOpenWebClipper = openWebClipperAction,
+                                onOpenConverter = openConverterAction,
+                                onOptimizeDocument = optimizeDocAction,
+                                availableUpdateVersion = availableUpdate?.versionName,
+                                onCheckForUpdate = checkUpdateAction,
                                 onOpenSettings = { showSettings = true },
                                 onOpenMeetingRecorder = { showMeetingRecorder = true },
                                 onOptimizeCurrentPdf = { file, name ->
+                                    pendingShareUris = emptyList()
                                     converterUri = null
                                     converterSourceFile = file
                                     converterFileName = name
                                     showConverterSheet = true
                                 },
                                 selectedDocument = selectedDocument,
+                                selectedDocumentInitialPage = selectedDocumentInitialPage,
                                 onSelectDocument = { nextDoc ->
                                     if (nextDoc == null && selectedDocument != null) {
                                         val curr = selectedDocument!!
                                         handlePageChanged(curr.id, curr.lastOpenedPage, immediate = true)
                                     }
+                                    selectedDocumentInitialPage = null
                                     selectedDocument = nextDoc
+                                },
+                                onOpenDocumentAtPage = { doc, pageIdx ->
+                                    selectedDocumentInitialPage = pageIdx
+                                    selectedDocument = doc
+                                },
+                                onAddTask = { text ->
+                                    taskRepository.addQuickTask(text)
+                                    tasks = taskRepository.getAllTasks()
+                                },
+                                onToggleTask = { item, completed ->
+                                    taskRepository.setTaskCompleted(item.id, completed)
+                                    tasks = taskRepository.getAllTasks()
+                                },
+                                onDeleteTask = { item ->
+                                    taskRepository.deleteTask(item.id)
+                                    tasks = taskRepository.getAllTasks()
+                                },
+                                onRestoreTask = { item ->
+                                    taskRepository.restoreTask(item)
+                                    tasks = taskRepository.getAllTasks()
+                                },
+                                onMarkAllTasksComplete = {
+                                    val changed = taskRepository.markAllOpenCompleted()
+                                    tasks = taskRepository.getAllTasks()
+                                    changed
+                                },
+                                onRestoreTasks = { restored ->
+                                    taskRepository.restoreTasks(restored)
+                                    tasks = taskRepository.getAllTasks()
+                                },
+                                onScanNotebooksForTasks = {
+                                    scanNotebooksForTasks(showFeedback = true)
+                                },
+                                onSyncTasksNotebook = {
+                                    syncConsolidatedTasksNotebook()
                                 },
                                 onPageChanged = { docId, pageIndex ->
                                     handlePageChanged(docId, pageIndex, immediate = false)
@@ -389,15 +1057,18 @@ class MainActivity : ComponentActivity() {
                                 cloudClient = cloudClient,
                                 initialIsSidebarMinimized = appSettings.isSidebarMinimized,
                                 onSidebarMinimizedChanged = { isMin -> appSettings.isSidebarMinimized = isMin },
-                                onDeleteDocument = { doc ->
-                                    repository.markDocumentDeleted(doc.id)
-                                    documents = repository.getAllDocuments()
-                                    if (selectedDocument?.id == doc.id) {
-                                        selectedDocument = null
-                                    }
-                                    Toast.makeText(this@MainActivity, "\"${doc.visibleName}\" moved to trash", Toast.LENGTH_SHORT).show()
-                                }
+                                onTogglePin = togglePinAction,
+                                onRenameDocument = renameDocAction,
+                                onDeleteDocument = deleteDocAction,
+                                onDeleteDocuments = deleteDocsAction,
+                                onRestoreDocument = restoreDocAction,
+                                onCreateFolder = createFolderAction,
+                                onMoveDocuments = moveDocsAction,
+                                onEditTask = editTaskAction,
+                                tasksNotebookSyncEnabled = tasksNotebookSyncEnabledState,
+                                onToggleTasksNotebookSync = toggleTasksNotebookSyncAction
                             )
+                            }
 
                             AnimatedVisibility(
                                 visible = showSettings,
@@ -407,17 +1078,111 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 BackHandler(enabled = showSettings) {
                                     themeModeState = appSettings.themeMode
+                                    experimentalMacUiState = appSettings.experimentalMacUi
+                                    accentPresetState = appSettings.accentColorPreset
+                                    customAccentHexState = appSettings.customAccentHex
+                                    defaultReadingModeState = appSettings.defaultReadingMode
+                                    tasksNotebookSyncEnabledState = appSettings.tasksNotebookSyncEnabled
                                     showSettings = false
+                                }
+                                val (demoDocCount, demoTaskCount) = remember(documents, tasks) {
+                                    TestDataSeeder.countTestData(documents, tasks)
                                 }
                                 SettingsScreen(
                                     isAuthenticated = authManager.isAuthenticated,
                                     deviceId = authManager.currentTokens.deviceId,
-                                    totalCacheSizeMb = blobStore.totalSizeBytes() / (1024f * 1024f),
-                                    cachedBlobCount = blobStore.blobCount(),
+                                    totalCacheSizeMb = cachedBlobSizeBytes / (1024f * 1024f),
+                                    cachedBlobCount = cachedBlobCount,
                                     appSettings = appSettings,
                                     onThemeChanged = { themeModeState = it },
+                                    onExperimentalMacUiChanged = { experimentalMacUiState = it },
+                                    onAccentColorChanged = { preset, hex ->
+                                        accentPresetState = preset
+                                        customAccentHexState = hex
+                                    },
+                                    defaultReadingMode = defaultReadingModeState,
+                                    onDefaultReadingModeChange = { mode ->
+                                        appSettings.defaultReadingMode = mode
+                                        defaultReadingModeState = mode
+                                    },
+                                    tasksNotebookSyncEnabled = tasksNotebookSyncEnabledState,
+                                    onTasksNotebookSyncChange = toggleTasksNotebookSyncAction,
+                                    installedVersionName = installedVersionName,
+                                    availableUpdate = availableUpdate,
+                                    isCheckingUpdate = isCheckingUpdate,
+                                    isDownloadingUpdate = isDownloadingUpdate,
+                                    updateProgress = updateDownloadProgress,
+                                    updateStatusMessage = updateStatusMessage,
+                                    onCheckForUpdate = { checkForAppUpdate(silent = false, openDialogIfAvailable = false) },
+                                    onDownloadAndInstallUpdate = { downloadAndInstallAppUpdate() },
+                                    hasTestData = demoDocCount > 0 || demoTaskCount > 0,
+                                    testDataDocCount = demoDocCount,
+                                    testDataTaskCount = demoTaskCount,
+                                    isPopulatingTestData = isPopulatingTestData,
+                                    onPopulateTestData = {
+                                        if (!isPopulatingTestData) {
+                                            lifecycleScope.launch {
+                                                isPopulatingTestData = true
+                                                val summary = withContext(Dispatchers.IO) {
+                                                    TestDataSeeder.populate(
+                                                        context = this@MainActivity,
+                                                        repository = repository,
+                                                        blobStore = blobStore,
+                                                        taskRepository = taskRepository,
+                                                        annotationStore = annotationStore
+                                                    )
+                                                }
+                                                documents = repository.getAllDocuments()
+                                                tasks = taskRepository.getAllTasks()
+                                                cacheVersion++
+                                                currentFolderId = ""
+                                                showOnboarding = false
+                                                isPopulatingTestData = false
+                                                Toast.makeText(
+                                                    this@MainActivity,
+                                                    "Loaded ${summary.folderCount} folders, ${summary.documentCount} files & ${summary.taskCount} tasks",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    },
+                                    onClearTestData = {
+                                        if (!isPopulatingTestData) {
+                                            lifecycleScope.launch {
+                                                isPopulatingTestData = true
+                                                val (removedDocs, removedTasks) = withContext(Dispatchers.IO) {
+                                                    TestDataSeeder.clear(
+                                                        repository = repository,
+                                                        taskRepository = taskRepository,
+                                                        annotationStore = annotationStore
+                                                    )
+                                                }
+                                                documents = repository.getAllDocuments()
+                                                tasks = taskRepository.getAllTasks()
+                                                cacheVersion++
+                                                if (selectedDocument?.isDemoSeed == true) {
+                                                    selectedDocument = null
+                                                    selectedDocumentInitialPage = null
+                                                }
+                                                if (currentFolderId.startsWith(TestDataSeeder.PREFIX)) {
+                                                    currentFolderId = ""
+                                                }
+                                                isPopulatingTestData = false
+                                                Toast.makeText(
+                                                    this@MainActivity,
+                                                    "Cleared $removedDocs test items & $removedTasks test tasks",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    },
                                     onBack = {
                                         themeModeState = appSettings.themeMode
+                                        experimentalMacUiState = appSettings.experimentalMacUi
+                                        accentPresetState = appSettings.accentColorPreset
+                                        customAccentHexState = appSettings.customAccentHex
+                                        defaultReadingModeState = appSettings.defaultReadingMode
+                                        tasksNotebookSyncEnabledState = appSettings.tasksNotebookSyncEnabled
                                         showSettings = false
                                     },
                                     onPairAccount = {
@@ -427,10 +1192,19 @@ class MainActivity : ComponentActivity() {
                                     onUnpairAccount = {
                                         authManager.clearTokens()
                                         repository.clearAll()
-                                        blobStore.clear()
-                                        annotationStore.clearAll()
+                                        taskRepository.clearAll()
+                                        CoverThumbnailCache.evictAll()
+                                        lifecycleScope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                blobStore.clear()
+                                                annotationStore.clearAll()
+                                            }
+                                            cacheVersion++
+                                        }
                                         documents = emptyList()
+                                        tasks = emptyList()
                                         selectedDocument = null
+                                        selectedDocumentInitialPage = null
                                         syncGeneration = 0L
                                         Toast.makeText(
                                             this@MainActivity,
@@ -444,54 +1218,245 @@ class MainActivity : ComponentActivity() {
                                         runSync()
                                     },
                                     onClearCache = {
-                                        blobStore.clear()
-                                        Toast.makeText(this@MainActivity, "Local cache cleared", Toast.LENGTH_SHORT).show()
+                                        CoverThumbnailCache.evictAll()
+                                        lifecycleScope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                blobStore.clear()
+                                            }
+                                            cacheVersion++
+                                            Toast.makeText(this@MainActivity, "Local cache cleared", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
                                 )
                             }
                         }
                     }
 
+                    if (showUpdateDialog && availableUpdate != null) {
+                        val rel = availableUpdate!!
+                        AlertDialog(
+                            onDismissRequest = { if (!isDownloadingUpdate) showUpdateDialog = false },
+                            title = { Text("Update Available — v${rel.versionName}") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        text = rel.notes.ifBlank { "A newer build of Un-remarkable is ready to install." },
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    if (rel.size > 0L) {
+                                        Text(
+                                            text = String.format(
+                                                java.util.Locale.US,
+                                                "Size: %.1f MB  •  Commit: %s",
+                                                rel.size / (1024f * 1024f),
+                                                rel.commit.ifBlank { "latest" }
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (isDownloadingUpdate) {
+                                        LinearProgressIndicator(
+                                            progress = { updateDownloadProgress.coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            gapSize = 0.dp,
+                                            drawStopIndicator = {}
+                                        )
+                                        Text(
+                                            text = updateStatusMessage ?: "Downloading...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else if (!updateStatusMessage.isNullOrBlank()) {
+                                        Text(
+                                            text = updateStatusMessage!!,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = { downloadAndInstallAppUpdate() },
+                                    enabled = !isDownloadingUpdate
+                                ) {
+                                    Text(if (isDownloadingUpdate) "Downloading..." else "Download & Install")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = { showUpdateDialog = false },
+                                    enabled = !isDownloadingUpdate
+                                ) {
+                                    Text("Later")
+                                }
+                            }
+                        )
+                    }
+
                     if (showQuickCapture) {
                         QuickCaptureDialog(
-                            onDismiss = { showQuickCapture = false },
+                            initialText = quickCaptureInitialText,
+                            initialIsTask = quickCaptureInitialIsTask,
+                            onDismiss = {
+                                showQuickCapture = false
+                                quickCaptureInitialText = ""
+                                quickCaptureInitialIsTask = true
+                            },
                             onCapture = { text, isTask ->
-                                lifecycleScope.launch {
-                                    val now = System.currentTimeMillis()
-                                    val pdfBytes = withContext(Dispatchers.Default) {
-                                        AndroidDocumentOptimizer.generateQuickCapturePdf(text, isTask, now)
+                                if (isTask) {
+                                    // Add directly to the central Tasks list instead of cluttering the library with single-task PDFs
+                                    val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                                    for (line in lines) {
+                                        taskRepository.addQuickTask(line)
                                     }
-                                    val pdfHash = sha256Hex(pdfBytes)
-                                    withContext(Dispatchers.IO) {
-                                        blobStore.putBlob(pdfHash, pdfBytes)
-                                    }
-                                    val firstLine = text.lineSequence().firstOrNull()?.trim().orEmpty().take(48)
-                                    val docTitle = (if (isTask) "[Task] $firstLine" else firstLine).ifBlank { "Quick Note" }
-                                    val docId = UUID.randomUUID().toString()
-                                    val newDoc = DocumentItem(
-                                        id = docId,
-                                        visibleName = docTitle,
-                                        parent = currentFolderId,
-                                        isFolder = false,
-                                        fileType = "pdf",
-                                        pageCount = 1,
-                                        pages = listOf(PageRef("page-0", 0)),
-                                        pinned = isTask,
-                                        lastModified = now,
-                                        hash = pdfHash,
-                                        subfiles = mapOf("$docId.pdf" to pdfHash),
-                                        tags = if (isTask) listOf("Task") else listOf("Note"),
-                                        localOnly = true
-                                    )
-                                    repository.upsertDocument(newDoc)
-                                    documents = repository.getAllDocuments()
-                                    selectedDocument = newDoc
+                                    tasks = taskRepository.getAllTasks()
                                     Toast.makeText(
                                         this@MainActivity,
-                                        if (authManager.isAuthenticated) "Saved & syncing to reMarkable..." else "Saved to library",
+                                        if (lines.size > 1) "Added ${lines.size} tasks to Tasks" else "Added to Tasks",
                                         Toast.LENGTH_SHORT
                                     ).show()
-                                    runSync(silentIfUnauthenticated = true)
+                                } else {
+                                    lifecycleScope.launch {
+                                        val now = System.currentTimeMillis()
+                                        val pdfBytes = withContext(Dispatchers.Default) {
+                                            AndroidDocumentOptimizer.generateQuickCapturePdf(text, false, now)
+                                        }
+                                        val pdfHash = sha256Hex(pdfBytes)
+                                        withContext(Dispatchers.IO) {
+                                            blobStore.putBlob(pdfHash, pdfBytes)
+                                        }
+                                        val firstLine = text.lineSequence().firstOrNull()?.trim().orEmpty().take(48)
+                                        val docTitle = firstLine.ifBlank { "Quick Note" }
+                                        val docId = UUID.randomUUID().toString()
+                                        val newDoc = DocumentItem(
+                                            id = docId,
+                                            visibleName = docTitle,
+                                            parent = currentFolderId,
+                                            isFolder = false,
+                                            fileType = "pdf",
+                                            pageCount = 1,
+                                            pages = listOf(PageRef("page-0", 0)),
+                                            pinned = false,
+                                            lastModified = now,
+                                            hash = pdfHash,
+                                            subfiles = mapOf("$docId.pdf" to pdfHash),
+                                            tags = listOf("Note"),
+                                            localOnly = true
+                                        )
+                                        repository.upsertDocument(newDoc)
+                                        documents = repository.getAllDocuments()
+                                        selectedDocumentInitialPage = null
+                                        selectedDocument = newDoc
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (authManager.isAuthenticated) "Saved & syncing to reMarkable..." else "Saved to library",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        runSync(silentIfUnauthenticated = true)
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    if (showWebClipper) {
+                        val folders = remember(documents) {
+                            documents
+                                .filter { it.isFolder && !it.deleted && it.parent != "trash" }
+                                .sortedBy { it.visibleName.lowercase(java.util.Locale.US) }
+                        }
+                        val defaultFolderId = remember(folders, currentFolderId) {
+                            val saved = appSettings.lastWebClipFolderId
+                            when {
+                                saved.isNotEmpty() && folders.any { it.id == saved } -> saved
+                                currentFolderId.isNotEmpty() && folders.any { it.id == currentFolderId } -> currentFolderId
+                                else -> ""
+                            }
+                        }
+                        WebClipperSheet(
+                            initialUrl = webClipUrl,
+                            initialTitle = webClipTitle,
+                            folders = folders,
+                            initialFolderId = defaultFolderId,
+                            isSaving = isWebClipping,
+                            progressMessage = webClipProgress,
+                            errorMessage = webClipError,
+                            onDismiss = {
+                                if (!isWebClipping) {
+                                    showWebClipper = false
+                                    webClipError = null
+                                }
+                            },
+                            onSave = { url, customTitle, folderId, mode ->
+                                lifecycleScope.launch {
+                                    isWebClipping = true
+                                    webClipError = null
+                                    webClipProgress = "Fetching web page..."
+                                    try {
+                                        val result = WebPagePdfConverter.convertUrlToPdf(
+                                            context = this@MainActivity,
+                                            url = url,
+                                            preferredTitle = customTitle.takeIf { it.isNotBlank() },
+                                            mode = mode,
+                                            onProgress = { msg ->
+                                                lifecycleScope.launch(Dispatchers.Main) {
+                                                    if (isWebClipping) webClipProgress = msg
+                                                }
+                                            }
+                                        )
+                                        webClipProgress = "Saving to library..."
+                                        val pdfHash = sha256Hex(result.pdfBytes)
+                                        withContext(Dispatchers.IO) {
+                                            blobStore.putBlob(pdfHash, result.pdfBytes)
+                                        }
+                                        val docId = UUID.randomUUID().toString()
+                                        val now = System.currentTimeMillis()
+                                        val safeTitle = result.resolvedTitle
+                                            .replace(Regex("""[\\/:*?"<>|]"""), " ")
+                                            .replace(Regex("""\s+"""), " ")
+                                            .trim()
+                                            .take(80)
+                                            .ifBlank { "Saved Web Page" }
+
+                                        val clippedDoc = DocumentItem(
+                                            id = docId,
+                                            visibleName = safeTitle,
+                                            parent = folderId,
+                                            isFolder = false,
+                                            fileType = "pdf",
+                                            pageCount = result.pageCount,
+                                            pages = (0 until result.pageCount).map { PageRef("page-$it", it) },
+                                            pinned = false,
+                                            lastModified = now,
+                                            hash = pdfHash,
+                                            subfiles = mapOf("$docId.pdf" to pdfHash),
+                                            tags = listOf("Web"),
+                                            localOnly = true
+                                        )
+                                        appSettings.lastWebClipFolderId = folderId
+                                        repository.upsertDocument(clippedDoc)
+                                        documents = repository.getAllDocuments()
+                                        currentFolderId = folderId
+                                        selectedDocumentInitialPage = null
+                                        selectedDocument = clippedDoc
+                                        isWebClipping = false
+                                        showWebClipper = false
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (authManager.isAuthenticated) {
+                                                "Saved \"${safeTitle}\" (${result.pageCount}p) & syncing to reMarkable..."
+                                            } else {
+                                                "Saved \"${safeTitle}\" (${result.pageCount}p) to library"
+                                            },
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        runSync(silentIfUnauthenticated = true)
+                                    } catch (e: Exception) {
+                                        isWebClipping = false
+                                        webClipError = e.message ?: "Could not convert this web page to PDF."
+                                    }
                                 }
                             }
                         )
@@ -513,8 +1478,13 @@ class MainActivity : ComponentActivity() {
 
                     if (showConverterSheet) {
                         val hasSource = converterUri != null || converterSourceFile != null
+                        val displayConverterFileName = if (pendingShareUris.isNotEmpty() && converterFileName.isNotBlank()) {
+                            "$converterFileName (+${pendingShareUris.size} queued)"
+                        } else {
+                            converterFileName
+                        }
                         ConverterSheet(
-                            fileName = converterFileName,
+                            fileName = displayConverterFileName,
                             hasInputSource = hasSource,
                             defaultProfile = appSettings.defaultDeviceProfile,
                             isConverting = isConverting,
@@ -530,7 +1500,11 @@ class MainActivity : ComponentActivity() {
                                     )
                                 )
                             },
-                            onDismiss = { if (!isConverting) showConverterSheet = false },
+                            onDismiss = {
+                                if (!isConverting) {
+                                    advancePendingShareQueue()
+                                }
+                            },
                             onStartConversion = { config ->
                                 val srcFile = converterSourceFile
                                 val srcUri = converterUri
@@ -544,7 +1518,12 @@ class MainActivity : ComponentActivity() {
                                                 inputFile = srcFile,
                                                 fileName = converterFileName,
                                                 config = config,
-                                                onProgress = { p -> conversionProgress = p.message }
+                                                onProgress = { p ->
+                                                    val msg = p.message
+                                                    lifecycleScope.launch(Dispatchers.Main) {
+                                                        if (isConverting) conversionProgress = msg
+                                                    }
+                                                }
                                             )
                                         } else {
                                             AndroidDocumentOptimizer.optimizeUri(
@@ -552,13 +1531,19 @@ class MainActivity : ComponentActivity() {
                                                 uri = srcUri!!,
                                                 fileName = converterFileName,
                                                 config = config,
-                                                onProgress = { p -> conversionProgress = p.message }
+                                                onProgress = { p ->
+                                                    val msg = p.message
+                                                    lifecycleScope.launch(Dispatchers.Main) {
+                                                        if (isConverting) conversionProgress = msg
+                                                    }
+                                                }
                                             )
                                         }
                                         val pdfHash = sha256Hex(result.pdfBytes)
                                         withContext(Dispatchers.IO) {
                                             blobStore.putBlob(pdfHash, result.pdfBytes)
                                         }
+                                        cacheVersion++
                                         val baseName = converterFileName
                                             .substringBeforeLast('.')
                                             .ifBlank { "Document" }
@@ -580,15 +1565,19 @@ class MainActivity : ComponentActivity() {
                                         )
                                         repository.upsertDocument(convertedDoc)
                                         documents = repository.getAllDocuments()
-                                        selectedDocument = convertedDoc
+                                        if (pendingShareUris.isEmpty()) {
+                                            selectedDocument = convertedDoc
+                                        }
                                         isConverting = false
-                                        showConverterSheet = false
                                         Toast.makeText(
                                             this@MainActivity,
                                             "Optimized ${result.pageCount} pages for ${config.targetProfile.displayName}",
                                             Toast.LENGTH_LONG
                                         ).show()
-                                        runSync(silentIfUnauthenticated = true)
+                                        advancePendingShareQueue()
+                                        if (pendingShareUris.isEmpty() && !showConverterSheet) {
+                                            runSync(silentIfUnauthenticated = true)
+                                        }
                                     } catch (e: Exception) {
                                         isConverting = false
                                         Toast.makeText(
@@ -615,17 +1604,35 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     private fun handleIncomingShareIntent(
         intent: Intent?,
-        onFileReceived: (Uri, String) -> Unit
+        onFilesReceived: (List<Uri>) -> Unit,
+        onWebUrlReceived: (url: String, title: String) -> Unit,
+        onPlainTextReceived: (text: String) -> Unit
     ) {
         if (intent == null) return
-        val uri: Uri? = when (intent.action) {
-            Intent.ACTION_SEND -> intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: intent.data
-            Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.firstOrNull()
-            else -> null
+        val uris: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: intent.data
+            )
+            Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+            else -> emptyList()
         }
-        if (uri != null) {
-            val fileName = queryFileName(uri) ?: "Shared Document.pdf"
-            onFileReceived(uri, fileName)
+        if (uris.isNotEmpty()) {
+            onFilesReceived(uris)
+            return
+        }
+
+        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()
+            if (sharedText.isEmpty()) return
+
+            val extractedUrl = WebPageParser.extractSharedUrl(sharedText)
+            if (extractedUrl != null) {
+                val initialTitle = WebPageParser.extractSharedTitle(subject, sharedText, extractedUrl)
+                onWebUrlReceived(extractedUrl, initialTitle)
+            } else {
+                onPlainTextReceived(sharedText)
+            }
         }
     }
 

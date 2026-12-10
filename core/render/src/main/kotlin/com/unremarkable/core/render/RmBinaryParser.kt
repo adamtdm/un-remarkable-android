@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.PriorityQueue
+import java.util.regex.Pattern
 import kotlin.math.PI
 import kotlin.math.abs
 
@@ -26,6 +27,27 @@ object RmBinaryParser {
     private const val TEXT_TOP_Y = -88f
     private const val SPECIAL_ANCHOR_TOP = 281474976710654L
     private const val SPECIAL_ANCHOR_BOTTOM = 281474976710655L
+    private const val MAX_DELETED_LENGTH = 10_000
+    private const val MAX_EXPANDED_TEXT_ITEMS = 200_000
+
+    private val IMAGE_DEF_PATTERN: Pattern = Pattern.compile(
+        "(.{16})\\x1c.{4}\\x1f.{2,10}?\\x2c.{4}.{1,2}\\x01([0-9A-Za-z_.-]+\\.(?:png|jpe?g|PNG|JPE?G))",
+        Pattern.DOTALL
+    )
+
+    private class ByteKey(val bytes: ByteArray) {
+        override fun equals(other: Any?): Boolean = other is ByteKey && bytes.contentEquals(other.bytes)
+        override fun hashCode(): Int = bytes.contentHashCode()
+    }
+
+    private data class RawImageItem(
+        val parent: CrdtId,
+        val imageRef: ByteKey,
+        val x: Float,
+        val y: Float,
+        val w: Float,
+        val h: Float
+    )
 
     data class CrdtId(val part1: Int, val part2: Long) {
         companion object {
@@ -124,7 +146,9 @@ object RmBinaryParser {
         val groups = LinkedHashMap<CrdtId, GroupNode>()
         fun groupFor(id: CrdtId): GroupNode = groups.getOrPut(id) { GroupNode(id) }
 
-        val highlights = mutableListOf<HighlightRect>()
+        val highlightItems = LinkedHashMap<CrdtId, Pair<List<HighlightRect>, Highlight?>>()
+        val imageNames = HashMap<ByteKey, String>()
+        val rawImageItems = LinkedHashMap<CrdtId, RawImageItem?>()
         var rawTextItems: List<SeqItem<Any>> = emptyList()
         var rawTextStyles: Map<CrdtId, ParagraphStyle> = emptyMap()
         var textPosX = -468f
@@ -133,7 +157,7 @@ object RmBinaryParser {
 
         while (r.pos + 8 <= bytes.size) {
             val blockLen = r.readUint32().toInt()
-            if (blockLen < 0 || r.pos + 4 + blockLen > bytes.size) break
+            if (blockLen < 0 || blockLen > bytes.size - r.pos - 4) break
             r.readUint8() // unknown (0)
             r.readUint8() // minVersion
             val curVersion = r.readUint8()
@@ -229,18 +253,20 @@ object RmBinaryParser {
 
                     0x03 -> { // SceneGlyphItemBlock: PDF / text highlight rectangles
                         r.readId(1)
-                        r.readId(2)
+                        val itemId = r.readId(2)
                         r.readId(3)
                         r.readId(4)
                         val deletedLen = r.readInt(5)
-                        if (deletedLen == 0 && r.hasSubblock(6, blockEnd)) {
+                        if (deletedLen != 0) {
+                            highlightItems.remove(itemId)
+                        } else if (r.hasSubblock(6, blockEnd)) {
                             val sub6End = r.readSubblock(6)
                             val itemType = r.readUint8()
                             if (itemType == 0x01) {
                                 r.readIntOptional(2, sub6End)
                                 r.readIntOptional(3, sub6End)
                                 val colorId = r.readInt(4)
-                                r.readString(5)
+                                val hlText = r.readString(5).trim()
                                 val rectsEnd = r.readSubblock(6)
                                 val numRects = r.readVarUint().toInt().coerceIn(0, 10_000)
                                 val rawRects = ArrayList<FloatArray>(numRects)
@@ -258,9 +284,20 @@ object RmBinaryParser {
                                 r.pos = rectsEnd
                                 val explicitColor = r.readColorOptional(10, sub6End)
                                 val penColor = PenColor.fromValue(colorId)
-                                for (rc in rawRects) {
-                                    highlights.add(HighlightRect(rc[0], rc[1], rc[2], rc[3], penColor, explicitColor))
+                                val rects = rawRects.map { rc ->
+                                    HighlightRect(rc[0], rc[1], rc[2], rc[3], penColor, explicitColor, hlText)
                                 }
+                                val quote = if (hlText.isNotEmpty()) {
+                                    val first = rawRects.firstOrNull()
+                                    Highlight(
+                                        text = hlText,
+                                        color = penColor,
+                                        explicitColor = explicitColor,
+                                        y = first?.get(1) ?: 0f,
+                                        x = first?.get(0) ?: 0f
+                                    )
+                                } else null
+                                highlightItems[itemId] = rects to quote
                             }
                             r.pos = sub6End
                         }
@@ -279,7 +316,7 @@ object RmBinaryParser {
                             val itemId = r.readId(2)
                             val leftId = r.readId(3)
                             val rightId = r.readId(4)
-                            val delLen = r.readInt(5)
+                            val delLen = r.readInt(5).coerceIn(0, MAX_DELETED_LENGTH)
                             var value: Any = ""
                             if (r.hasSubblock(6, itemEnd)) {
                                 val strEnd = r.readSubblock(6)
@@ -329,6 +366,63 @@ object RmBinaryParser {
                         rawTextItems = items
                         rawTextStyles = styles
                     }
+
+                    0x0E -> { // ImageInfoBlock (block 14): maps 16-byte image ID to filename
+                        val rawStr = String(bytes, r.pos, blockEnd - r.pos, StandardCharsets.ISO_8859_1)
+                        val matcher = IMAGE_DEF_PATTERN.matcher(rawStr)
+                        while (matcher.find()) {
+                            val idBytes = matcher.group(1)?.toByteArray(StandardCharsets.ISO_8859_1) ?: continue
+                            val fileName = matcher.group(2) ?: continue
+                            imageNames[ByteKey(idBytes)] = fileName
+                        }
+                    }
+
+                    0x0F -> { // SceneImageItemBlock (block 15): places image quad inside parent group
+                        val parent = r.readId(1)
+                        val itemId = r.readId(2)
+                        r.readId(3)
+                        r.readId(4)
+                        val deleted = r.readInt(5)
+                        if (deleted != 0 || !r.hasSubblock(6, blockEnd)) {
+                            rawImageItems[itemId] = null
+                        } else {
+                            val sub6End = r.readSubblock(6).coerceAtMost(blockEnd)
+                            r.readUint8() // item type
+                            val refGroupEnd = r.readSubblock(1).coerceAtMost(sub6End)
+                            r.readId(1)
+                            val refEnd = r.readSubblock(2).coerceAtMost(refGroupEnd)
+                            val refLen = (refEnd - r.pos).coerceAtLeast(0)
+                            val imageRef = r.readBytes(refLen)
+                            r.pos = refGroupEnd
+                            r.readId(2)
+                            val quadEnd = r.readSubblock(3).coerceAtMost(sub6End)
+                            val countLong = r.readVarUint()
+                            val maxFloats = ((quadEnd - r.pos).coerceAtLeast(0)) / 4
+                            val count = countLong.coerceIn(0L, maxFloats.toLong()).toInt()
+                            if (count >= 4) {
+                                var minX = Float.POSITIVE_INFINITY
+                                var maxX = Float.NEGATIVE_INFINITY
+                                var minY = Float.POSITIVE_INFINITY
+                                var maxY = Float.NEGATIVE_INFINITY
+                                repeat(count / 4) {
+                                    val fx = r.readFloat32()
+                                    val fy = r.readFloat32()
+                                    r.readFloat32() // texture u
+                                    r.readFloat32() // texture v
+                                    if (fx < minX) minX = fx
+                                    if (fx > maxX) maxX = fx
+                                    if (fy < minY) minY = fy
+                                    if (fy > maxY) maxY = fy
+                                }
+                                val w = maxX - minX
+                                val h = maxY - minY
+                                if (w.isFinite() && h.isFinite() && w > 0f && h > 0f) {
+                                    rawImageItems[itemId] = RawImageItem(parent, ByteKey(imageRef), minX, minY, w, h)
+                                }
+                            }
+                            r.pos = sub6End
+                        }
+                    }
                 }
             } catch (_: Exception) {
                 // Skip malformed block cleanly using framing length
@@ -347,6 +441,7 @@ object RmBinaryParser {
         // Traverse scene tree from root CrdtId(0, 1) (or fallback to all top-level groups)
         val layers = mutableListOf<Layer>()
         val visitedGroups = HashSet<CrdtId>()
+        val groupOffsets = HashMap<CrdtId, Pair<Float, Float>>()
         val rootGroup = groups[CrdtId(0, 1L)]
 
         fun collectStrokes(group: GroupNode, ax: Float, ay: Float, out: MutableList<Stroke>) {
@@ -355,6 +450,7 @@ object RmBinaryParser {
             val gy = group.anchorId?.let { anchorMap[it] ?: 0f } ?: 0f
             val totalAx = ax + gx
             val totalAy = ay + gy
+            groupOffsets[group.nodeId] = totalAx to totalAy
 
             // Deduplicate groups added via both SceneTreeBlock and SceneGroupItemBlock
             val orderedValues = toposortValues(group.items)
@@ -383,6 +479,7 @@ object RmBinaryParser {
 
         if (rootGroup != null) {
             visitedGroups.add(rootGroup.nodeId)
+            groupOffsets[rootGroup.nodeId] = 0f to 0f
             val rootChildren = toposortValues(rootGroup.items)
             val directStrokes = mutableListOf<Stroke>()
             val seenLayers = HashSet<CrdtId>()
@@ -422,7 +519,8 @@ object RmBinaryParser {
             for (layer in layers) {
                 for (s in layer.strokes) {
                     for (pt in s.points) {
-                        if (abs(pt.x) > 706f || pt.y > 1880f) {
+                        // Only width tells the tablets apart: ink below the frame is a scrolled, longer page.
+                        if (abs(pt.x) > 706f) {
                             exceedsRm2 = true
                             break
                         }
@@ -435,13 +533,35 @@ object RmBinaryParser {
             else Page.DEFAULT_WIDTH to Page.DEFAULT_HEIGHT
         }
 
+        val pastedImages = mutableListOf<PastedImage>()
+        for (item in rawImageItems.values) {
+            if (item == null) continue
+            val fileName = imageNames[item.imageRef] ?: continue
+            val (ax, ay) = groupOffsets[item.parent] ?: (0f to 0f)
+            pastedImages.add(
+                PastedImage(
+                    fileName = fileName,
+                    x = item.x + ax,
+                    y = item.y + ay,
+                    width = item.w,
+                    height = item.h,
+                    parentGroupId = item.parent.part1 to item.parent.part2.toInt()
+                )
+            )
+        }
+
+        val textHighlights = highlightItems.values.mapNotNull { it.second }
+            .sortedWith(compareBy<Highlight>({ it.y }, { it.x }))
+
         return Page(
             width = pageW,
             height = pageH,
             layers = layers,
             centerOriginX = true,
-            highlights = highlights,
+            highlights = highlightItems.values.flatMap { it.first },
+            textHighlights = textHighlights,
             typedParagraphs = paragraphs,
+            pastedImages = pastedImages,
             textPosX = textPosX,
             textPosY = textPosY,
             textWidth = textWidth
@@ -456,8 +576,8 @@ object RmBinaryParser {
         val ptsEnd = r.readSubblock(5)
         val pointSize = if (version == 1) 24 else 14
         val dataLen = (ptsEnd - r.pos).coerceAtLeast(0)
-        val numPoints = dataLen / pointSize
-        val points = ArrayList<StrokePoint>(numPoints)
+        val numPoints = (dataLen / pointSize).coerceIn(0, 500_000)
+        val points = ArrayList<StrokePoint>(numPoints.coerceAtMost(4096))
 
         for (i in 0 until numPoints) {
             val x = r.readFloat32()
@@ -520,12 +640,15 @@ object RmBinaryParser {
         // Expand multi-character CRDT strings into single-character items so edits & anchors resolve accurately
         val expanded = mutableListOf<SeqItem<Any>>()
         for (item in rawItems) {
+            if (expanded.size >= MAX_EXPANDED_TEXT_ITEMS) break
             when {
                 item.deletedLength > 0 -> {
+                    val safeDeletedLen = item.deletedLength.coerceIn(0, MAX_DELETED_LENGTH)
                     var curId = item.itemId
                     var curLeft = item.leftId
-                    for (i in 0 until item.deletedLength) {
-                        val nextRight = if (i < item.deletedLength - 1) CrdtId(curId.part1, curId.part2 + 1) else item.rightId
+                    for (i in 0 until safeDeletedLen) {
+                        if (expanded.size >= MAX_EXPANDED_TEXT_ITEMS) break
+                        val nextRight = if (i < safeDeletedLen - 1) CrdtId(curId.part1, curId.part2 + 1) else item.rightId
                         expanded.add(SeqItem(curId, curLeft, nextRight, 1, ""))
                         curLeft = curId
                         curId = nextRight
@@ -537,6 +660,7 @@ object RmBinaryParser {
                     var curId = item.itemId
                     var curLeft = item.leftId
                     for (i in s.indices) {
+                        if (expanded.size >= MAX_EXPANDED_TEXT_ITEMS) break
                         val nextRight = if (i < s.length - 1) CrdtId(curId.part1, curId.part2 + 1) else item.rightId
                         expanded.add(SeqItem(curId, curLeft, nextRight, 0, s[i].toString()))
                         curLeft = curId
@@ -704,7 +828,7 @@ object RmBinaryParser {
 
         fun readBytes(len: Int): ByteArray {
             if (len <= 0) return ByteArray(0)
-            if (pos + len > data.size) throw IndexOutOfBoundsException("EOF")
+            if (len > data.size - pos) throw IndexOutOfBoundsException("EOF")
             val out = data.copyOfRange(pos, pos + len)
             pos += len
             return out
@@ -755,7 +879,7 @@ object RmBinaryParser {
 
         fun enterLength4(): Int {
             val len = readUint32().toInt().coerceAtLeast(0)
-            return (pos + len).coerceAtMost(data.size)
+            return pos + len.coerceAtMost(data.size - pos)
         }
 
         fun readSubblock(index: Int): Int {

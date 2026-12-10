@@ -24,6 +24,10 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +60,7 @@ import com.unremarkable.android.render.DocumentExporter
 import com.unremarkable.android.render.PdfDocumentRenderer
 import com.unremarkable.android.render.PdfOutlineParser
 import com.unremarkable.android.render.RmPageCanvasRenderer
+import com.unremarkable.android.render.TocEntry
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
 import com.unremarkable.android.storage.PageTurnMode
@@ -71,6 +76,7 @@ import com.unremarkable.android.ui.theme.Zinc900
 import com.unremarkable.core.cloud.BlobStore
 import com.unremarkable.core.cloud.RMCloudClient
 import com.unremarkable.core.model.DocumentItem
+import com.unremarkable.core.render.Highlight
 import com.unremarkable.core.render.RmBinaryParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -78,6 +84,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private enum class FitMode { FIT_PAGE, FIT_WIDTH }
 
@@ -105,6 +112,7 @@ fun ReaderScreen(
     onOpenMeetingRecorder: () -> Unit = {},
     onOptimizeCurrentPdf: ((File, String) -> Unit)? = null,
     onPageChanged: ((docId: String, pageIndex: Int) -> Unit)? = null,
+    initialPageOverride: Int? = null,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -112,11 +120,12 @@ fun ReaderScreen(
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
 
-    val initialPage = (document.lastOpenedPage + 1).coerceAtLeast(1)
+    val resolvedInitialIdx = initialPageOverride ?: document.lastOpenedPage
+    val initialPage = (resolvedInitialIdx + 1).coerceAtLeast(1)
     var totalPages by remember(document.id) {
         mutableIntStateOf(maxOf(document.pages.size, document.pageCount, 1))
     }
-    var currentPage by remember(document.id) {
+    var currentPage by remember(document.id, initialPageOverride) {
         mutableIntStateOf(if (totalPages > 1) initialPage.coerceIn(1, totalPages) else initialPage)
     }
 
@@ -162,10 +171,24 @@ fun ReaderScreen(
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     }
 
-    var fitMode by remember { mutableStateOf(FitMode.FIT_PAGE) }
+    val globalReadingMode = appSettings?.defaultReadingMode ?: "paged"
+    val globalPageTurnMode = appSettings?.pageTurnMode ?: PageTurnMode.SWIPE
+    var readingMode by remember(document.id, globalReadingMode) {
+        mutableStateOf(appSettings?.getDocumentReadingMode(document.id) ?: globalReadingMode)
+    }
+    val isScrollMode = readingMode == "scroll"
+    var pageTurnMode by remember(document.id, globalPageTurnMode) {
+        mutableStateOf(appSettings?.getDocumentPageTurnMode(document.id) ?: globalPageTurnMode)
+    }
+    var fitMode by remember(document.id) { mutableStateOf(if (appSettings?.getDocumentReaderFlag(document.id, "fit_width") == true) FitMode.FIT_WIDTH else FitMode.FIT_PAGE) }
+    var isRtl by remember(document.id) { mutableStateOf(appSettings?.getDocumentReaderFlag(document.id, "rtl") == true) }
+    var coverAlone by remember(document.id) { mutableStateOf(appSettings?.getDocumentReaderFlag(document.id, "cover_alone") ?: true) }
     var isHudVisible by remember { mutableStateOf(true) }
     var isDrawingMode by remember { mutableStateOf(false) }
-    var isDualPageMode by remember { mutableStateOf(false) }
+    var dualPagePreference by remember(document.id) { mutableStateOf(appSettings?.getDocumentReaderFlag(document.id, "dual_page") == true) }
+    val isDualPageMode = dualPagePreference && !isScrollMode
+    var isScrubbing by remember(document.id) { mutableStateOf(false) }
+    var scrubPageIdx by remember(document.id) { mutableIntStateOf((currentPage - 1).coerceAtLeast(0)) }
 
     // Pinch-to-Zoom & Pan state (reset atomically with renderedSpread so old page never jumps before swap)
     var zoomScale by remember(document.id) { mutableFloatStateOf(1f) }
@@ -204,33 +227,43 @@ fun ReaderScreen(
     var showFavoritesShelf by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
-    var isCurrentPageBookmarked by remember(document.id, currentPage) {
-        mutableStateOf(annotationStore?.isBookmarked(document.id, currentPage) ?: false)
+    var bookmarkedPages by remember(document.id) { mutableStateOf<Set<Int>>(emptySet()) }
+    LaunchedEffect(document.id, annotationStore) {
+        bookmarkedPages = if (annotationStore != null) {
+            withContext(Dispatchers.IO) { annotationStore.getBookmarks(document.id) }
+        } else {
+            emptySet()
+        }
+    }
+    val isCurrentPageBookmarked = currentPage in bookmarkedPages
+
+    val leftPage = remember(currentPage, isDualPageMode, coverAlone) {
+        readerSpreadStart(currentPage, isDualPageMode, coverAlone)
+    }
+    val rightPage = remember(leftPage, isDualPageMode, totalPages, coverAlone) {
+        if (!isDualPageMode || (coverAlone && leftPage == 1)) null else (leftPage + 1).takeIf { it <= totalPages }
     }
 
-    val leftPage = remember(currentPage, isDualPageMode) {
-        if (!isDualPageMode) currentPage else if (currentPage % 2 == 1) currentPage else (currentPage - 1).coerceAtLeast(1)
-    }
-    val rightPage = remember(leftPage, isDualPageMode, totalPages) {
-        if (!isDualPageMode) null else (leftPage + 1).takeIf { it <= totalPages }
-    }
-
-    // Local stylus/touch annotation strokes
+    // Local stylus/touch annotation strokes (loaded off main thread)
     var pageStrokesMap by remember(document.id) { mutableStateOf<Map<Int, List<DrawnStroke>>>(emptyMap()) }
-    LaunchedEffect(document.id, leftPage, rightPage) {
+    LaunchedEffect(document.id, leftPage, rightPage, annotationStore) {
         if (annotationStore != null) {
+            val (leftStrokes, rightStrokes) = withContext(Dispatchers.IO) {
+                annotationStore.loadStrokes(document.id, leftPage) to
+                    rightPage?.let { annotationStore.loadStrokes(document.id, it) }
+            }
             val updated = pageStrokesMap.toMutableMap()
-            updated[leftPage] = annotationStore.loadStrokes(document.id, leftPage)
-            if (rightPage != null) {
-                updated[rightPage] = annotationStore.loadStrokes(document.id, rightPage)
+            updated[leftPage] = leftStrokes
+            if (rightPage != null && rightStrokes != null) {
+                updated[rightPage] = rightStrokes
             }
             pageStrokesMap = updated
         }
     }
 
-    // Auto-hide HUD after 4.5s while reading cleanly
-    LaunchedEffect(isHudVisible, isDrawingMode) {
-        if (isHudVisible && !isDrawingMode) {
+    // Auto-hide HUD after 4.5s of inactivity while reading cleanly
+    LaunchedEffect(isHudVisible, isDrawingMode, currentPage, isScrubbing) {
+        if (isHudVisible && !isDrawingMode && !isScrubbing) {
             delay(4500)
             isHudVisible = false
         }
@@ -244,11 +277,13 @@ fun ReaderScreen(
     val epubEntry = remember(document.id, document.subfiles, pdfHash) {
         if (pdfHash == null) document.subfiles.entries.find { it.key.endsWith(".epub", ignoreCase = true) } else null
     }
-    val epubHash = epubEntry?.value
+    val epubHash = epubEntry?.value ?: if (pdfHash == null && document.fileType.equals("epub", ignoreCase = true)) document.hash.takeIf { it.isNotBlank() } else null
 
     var pdfRenderer by remember(document.id, pdfHash) { mutableStateOf<PdfDocumentRenderer?>(null) }
     var epubPages by remember(document.id, epubHash) { mutableStateOf<List<List<String>>>(emptyList()) }
-    var isLoadingFile by remember(document.id) { mutableStateOf(false) }
+    var isLoadingFile by remember(document.id, pdfHash, epubHash) {
+        mutableStateOf(blobStore != null && (!pdfHash.isNullOrBlank() || !epubHash.isNullOrBlank()))
+    }
     var loadError by remember(document.id) { mutableStateOf<String?>(null) }
     var retryToken by remember { mutableIntStateOf(0) }
 
@@ -264,61 +299,67 @@ fun ReaderScreen(
     // Download & open base PDF or EPUB container on-demand
     LaunchedEffect(document.id, pdfHash, epubHash, retryToken) {
         loadError = null
-        if (blobStore == null) return@LaunchedEffect
+        if (blobStore == null) {
+            isLoadingFile = false
+            return@LaunchedEffect
+        }
 
         if (!pdfHash.isNullOrBlank()) {
-            val blobFile = blobStore.getBlobFile(pdfHash)
-            if (!blobFile.exists() || blobFile.length() == 0L) {
-                if (cloudClient != null) {
-                    isLoadingFile = true
-                    try {
-                        cloudClient.downloadBlobToFile(pdfHash, blobFile, pdfEntry?.key ?: "${document.id}.pdf")
-                    } catch (e: Exception) {
-                        loadError = e.message ?: "Unable to download PDF from reMarkable Cloud"
-                    } finally {
-                        isLoadingFile = false
-                    }
-                } else {
-                    loadError = "Connect to reMarkable Cloud to download this PDF"
-                }
-            }
-            if (blobFile.exists() && blobFile.length() > 0L) {
-                val opened = PdfDocumentRenderer.open(blobFile)
-                if (opened != null) {
-                    pdfRenderer = opened
-                    totalPages = if (document.pages.isNotEmpty()) {
-                        document.pages.size
+            isLoadingFile = true
+            try {
+                val blobFile = blobStore.getBlobFile(pdfHash)
+                if (!blobFile.exists() || blobFile.length() == 0L) {
+                    if (cloudClient != null) {
+                        try {
+                            cloudClient.downloadBlobToFile(pdfHash, blobFile, pdfEntry?.key ?: "${document.id}.pdf")
+                        } catch (e: Exception) {
+                            loadError = e.message ?: "Unable to download PDF from reMarkable Cloud"
+                        }
                     } else {
-                        opened.pageCount.coerceAtLeast(1)
+                        loadError = "Connect to reMarkable Cloud to download this PDF"
                     }
-                } else {
-                    loadError = "PDF file could not be opened"
                 }
+                if (blobFile.exists() && blobFile.length() > 0L) {
+                    val opened = withContext(Dispatchers.IO) { PdfDocumentRenderer.open(blobFile) }
+                    if (opened != null) {
+                        pdfRenderer = opened
+                        totalPages = maxOf(document.pages.size, opened.pageCount, 1)
+                    } else {
+                        loadError = "PDF file could not be opened"
+                    }
+                }
+            } finally {
+                isLoadingFile = false
             }
         } else if (!epubHash.isNullOrBlank()) {
-            val blobFile = blobStore.getBlobFile(epubHash)
-            if (!blobFile.exists() || blobFile.length() == 0L) {
-                if (cloudClient != null) {
-                    isLoadingFile = true
-                    try {
-                        cloudClient.downloadBlobToFile(epubHash, blobFile, epubEntry?.key ?: "${document.id}.epub")
-                    } catch (e: Exception) {
-                        loadError = e.message ?: "Unable to download EPUB from reMarkable Cloud"
-                    } finally {
-                        isLoadingFile = false
+            isLoadingFile = true
+            try {
+                val blobFile = blobStore.getBlobFile(epubHash)
+                if (!blobFile.exists() || blobFile.length() == 0L) {
+                    if (cloudClient != null) {
+                        try {
+                            cloudClient.downloadBlobToFile(epubHash, blobFile, epubEntry?.key ?: "${document.id}.epub")
+                        } catch (e: Exception) {
+                            loadError = e.message ?: "Unable to download EPUB from reMarkable Cloud"
+                        }
+                    } else {
+                        loadError = "Connect to reMarkable Cloud to download this EPUB"
                     }
                 }
-            }
-            if (blobFile.exists() && blobFile.length() > 0L) {
-                val extracted = withContext(Dispatchers.Default) {
-                    RmPageCanvasRenderer.extractEpubPages(blobFile)
+                if (blobFile.exists() && blobFile.length() > 0L) {
+                    val extracted = withContext(Dispatchers.Default) {
+                        RmPageCanvasRenderer.extractEpubPages(blobFile)
+                    }
+                    epubPages = extracted
+                    if (extracted.isNotEmpty()) {
+                        totalPages = maxOf(extracted.size, document.pages.size, 1)
+                    }
                 }
-                epubPages = extracted
-                if (extracted.isNotEmpty() && document.pages.isEmpty()) {
-                    totalPages = extracted.size
-                }
+            } finally {
+                isLoadingFile = false
             }
         } else {
+            isLoadingFile = false
             val rmCount = document.subfiles.keys.count { it.endsWith(".rm", ignoreCase = true) }
             totalPages = maxOf(document.pages.size, document.pageCount, rmCount, 1)
         }
@@ -350,8 +391,31 @@ fun ReaderScreen(
             }
         }
 
+        val rmPage = withContext(Dispatchers.Default) {
+            rmBytes?.let { RmBinaryParser.parse(it) }
+        }
+
+        // Download any missing pasted-image blobs on-demand if cloudClient is available
+        if (rmPage != null && rmPage.pastedImages.isNotEmpty() && blobStore != null && cloudClient != null) {
+            val pageId = pageRef?.pageId
+            for (img in rmPage.pastedImages) {
+                val directKey = if (!pageId.isNullOrBlank()) "${document.id}/$pageId/${img.fileName}" else null
+                val entry = directKey?.let { key -> document.subfiles[key]?.let { key to it } }
+                    ?: document.subfiles.entries.firstOrNull { (k, _) ->
+                        (!pageId.isNullOrBlank() && k.endsWith("/$pageId/${img.fileName}")) ||
+                            k.endsWith("/${img.fileName}") || k == img.fileName
+                    }?.let { it.key to it.value }
+                if (entry != null && !blobStore.hasBlob(entry.second)) {
+                    runCatching {
+                        val imgBytes = cloudClient.getBlob(entry.second, entry.first)
+                        blobStore.putBlob(entry.second, imgBytes)
+                    }
+                }
+            }
+        }
+        val imageResolver = DocumentExporter.buildPageImageResolver(document, pageIdx, blobStore)
+
         withContext(Dispatchers.Default) {
-            val rmPage = rmBytes?.let { RmBinaryParser.parse(it) }
             val renderer = pdfRenderer
             val rawPdfIdx = DocumentExporter.resolvePdfPageIndex(document, pageIdx)
             val hasPdfBacking = renderer != null && rawPdfIdx in 0 until renderer.pageCount
@@ -384,7 +448,14 @@ fun ReaderScreen(
                         canvas.drawBitmap(rawPdfBmp, 0f, 0f, pdfPaint)
                         rawPdfBmp.recycle()
                         if (rmPage != null) {
-                            RmPageCanvasRenderer.drawRmOverlay(canvas, rmPage, shouldInvertColors, mutable.width, mutable.height)
+                            RmPageCanvasRenderer.drawRmOverlay(
+                                canvas = canvas,
+                                rmPage = rmPage,
+                                darkMode = shouldInvertColors,
+                                targetWidth = mutable.width,
+                                targetHeight = mutable.height,
+                                imageResolver = imageResolver
+                            )
                         }
                         mutable
                     } else {
@@ -397,21 +468,35 @@ fun ReaderScreen(
                     val lines = epubPages.getOrElse(pageIdx.coerceIn(0, epubPages.lastIndex)) { emptyList() }
                     val bmp = RmPageCanvasRenderer.renderEpubTextPage(lines, pageNum, totalPages, effectiveInvert)
                     if (rmPage != null) {
-                        RmPageCanvasRenderer.drawRmOverlay(Canvas(bmp), rmPage, effectiveInvert, bmp.width, bmp.height)
+                        RmPageCanvasRenderer.drawRmOverlay(
+                            canvas = Canvas(bmp),
+                            rmPage = rmPage,
+                            darkMode = effectiveInvert,
+                            targetWidth = bmp.width,
+                            targetHeight = bmp.height,
+                            imageResolver = imageResolver
+                        )
                     }
                     bmp
                 }
 
                 else -> {
-                    RmPageCanvasRenderer.renderNotebookPage(rmPage, effectiveInvert, 1404, 1872)
+                    RmPageCanvasRenderer.renderNotebookPage(
+                        rmPage = rmPage,
+                        darkMode = effectiveInvert,
+                        targetWidth = 1404,
+                        targetHeight = 1872,
+                        extendLongPages = true,
+                        imageResolver = imageResolver
+                    )
                 }
             }
         }
     }
 
     // Render active page(s) and prefetch adjacent .rm blobs in background
-    LaunchedEffect(document.id, leftPage, rightPage, pdfRenderer, epubPages, isLoadingFile, isAppDark, userInvertOverride, retryToken) {
-        if (isLoadingFile) return@LaunchedEffect
+    LaunchedEffect(document.id, leftPage, rightPage, pdfRenderer, epubPages, isLoadingFile, isAppDark, userInvertOverride, retryToken, isScrollMode) {
+        if (isLoadingFile || isScrollMode) return@LaunchedEffect
         isPageRendering = true
         val nextLeft = loadCompositePage(leftPage)
         val nextRight = rightPage?.let { loadCompositePage(it) }
@@ -447,10 +532,48 @@ fun ReaderScreen(
         }
     }
 
-    val tocEntries = remember(pdfRenderer?.sourceFile, totalPages) {
-        val f = pdfRenderer?.sourceFile
-        if (f != null && f.exists()) PdfOutlineParser.extractToc(f, totalPages)
-        else PdfOutlineParser.extractToc(File(""), totalPages)
+    var tocEntries by remember(document.id) { mutableStateOf<List<TocEntry>>(emptyList()) }
+    var docHighlights by remember(document.id) { mutableStateOf<List<Pair<Int, Highlight>>>(emptyList()) }
+    var isLoadingContents by remember(document.id) { mutableStateOf(false) }
+
+    LaunchedEffect(showTocDialog, document.id, pdfRenderer?.sourceFile, totalPages) {
+        if (!showTocDialog) return@LaunchedEffect
+        isLoadingContents = true
+        try {
+            val pdfFile = pdfRenderer?.sourceFile
+            val (loadedToc, loadedHighlights, loadedBookmarks) = withContext(Dispatchers.IO) {
+                val toc = if (pdfFile != null && pdfFile.exists()) {
+                    PdfOutlineParser.extractToc(pdfFile, totalPages)
+                } else {
+                    PdfOutlineParser.extractToc(File(""), totalPages)
+                }
+
+                val highlightsList = mutableListOf<Pair<Int, Highlight>>()
+                if (blobStore != null) {
+                    val pageCountToScan = maxOf(document.pages.size, totalPages)
+                    val seenHashes = HashSet<String>()
+                    for (pageIdx in 0 until pageCountToScan) {
+                        val rmHash = DocumentExporter.resolveRmBlobHash(document, pageIdx) ?: continue
+                        if (!seenHashes.add(rmHash)) continue
+                        val rmBytes = blobStore.getBlob(rmHash) ?: continue
+                        val parsed = runCatching { RmBinaryParser.parse(rmBytes) }.getOrNull() ?: continue
+                        for (hl in parsed.textHighlights) {
+                            if (hl.text.isNotBlank()) {
+                                highlightsList.add(pageIdx to hl)
+                            }
+                        }
+                    }
+                }
+
+                val bookmarks = annotationStore?.getBookmarks(document.id).orEmpty()
+                Triple(toc, highlightsList, bookmarks)
+            }
+            tocEntries = loadedToc
+            docHighlights = loadedHighlights
+            bookmarkedPages = loadedBookmarks
+        } finally {
+            isLoadingContents = false
+        }
     }
 
     val activeRenderer = pdfRenderer
@@ -465,8 +588,25 @@ fun ReaderScreen(
         else -> PaperBgPrimary
     }
     val swipeThresholdPx = with(density) { 48.dp.toPx() }
-    val pageStep = if (isDualPageMode) 2 else 1
-    val pageTurnMode = appSettings?.pageTurnMode ?: PageTurnMode.SWIPE
+
+    // Always compute turns from live MutableState (`currentPage`, `totalPages`) so long-lived
+    // pointerInput gesture coroutines never read a stale `leftPage`/`rightPage` snapshot.
+    fun turnPage(forward: Boolean, hideHud: Boolean = true) {
+        currentPage = nextPageAfterTurn(
+            currentPage = currentPage,
+            totalPages = totalPages,
+            forward = forward,
+            isDualPageMode = isDualPageMode,
+            coverAlone = coverAlone
+        )
+        if (hideHud) {
+            isHudVisible = false
+        }
+    }
+    val latestTurnPage by rememberUpdatedState<(Boolean) -> Unit>({ forward -> turnPage(forward, hideHud = true) })
+    val latestPageTurnMode by rememberUpdatedState(pageTurnMode)
+    val latestIsRtl by rememberUpdatedState(isRtl)
+
 
     Box(
         modifier = modifier
@@ -474,9 +614,10 @@ fun ReaderScreen(
             .background(canvasBackground)
             .onSizeChanged { viewportSize = it }
             // Pinch-to-zoom, focal pan when zoomed, and horizontal swipe page turn at 1x
-            .pointerInput(document.id, isDrawingMode, fitMode, isDualPageMode, totalPages, pageTurnMode, isFullscreen) {
-                if (isDrawingMode) return@pointerInput
+            .pointerInput(document.id, isDrawingMode, fitMode, isDualPageMode, isFullscreen, isScrollMode, coverAlone) {
+                if (isDrawingMode || isScrollMode) return@pointerInput
                 awaitEachGesture {
+                    // The sibling tap detector consumes down; swipes must still observe it.
                     val down = awaitFirstDown(requireUnconsumed = false)
                     var wasMultiTouch = false
                     val startPos = down.position
@@ -512,28 +653,29 @@ fun ReaderScreen(
                                 }
                             }
                         }
+                        if (!wasMultiTouch && abs(lastPos.x - startPos.x) > swipeThresholdPx &&
+                            abs(lastPos.x - startPos.x) > abs(lastPos.y - startPos.y) * 1.25f) {
+                            event.changes.forEach { it.consume() }
+                        }
                     } while (event.changes.any { it.pressed })
 
                     if (zoomScale < 1.03f) {
                         resetZoom()
                     }
-                    val canSwipeTurn = pageTurnMode == PageTurnMode.SWIPE || pageTurnMode == PageTurnMode.BOTH
+                    val mode = latestPageTurnMode
+                    val canSwipeTurn = mode == PageTurnMode.SWIPE || mode == PageTurnMode.BOTH
                     if (canSwipeTurn && !wasMultiTouch && zoomScale <= 1.04f) {
                         val totalSwipeX = lastPos.x - startPos.x
                         val totalSwipeY = lastPos.y - startPos.y
                         if (abs(totalSwipeX) > swipeThresholdPx && abs(totalSwipeX) > abs(totalSwipeY) * 1.25f) {
-                            if (totalSwipeX < 0 && currentPage < totalPages) {
-                                currentPage = (currentPage + pageStep).coerceAtMost(totalPages)
-                            } else if (totalSwipeX > 0 && currentPage > 1) {
-                                currentPage = (currentPage - pageStep).coerceAtLeast(1)
-                            }
+                            latestTurnPage((totalSwipeX < 0) != latestIsRtl)
                         }
                     }
                 }
             }
-            // Double-tap 2.25x zoom toggle + edge-tap page turns (disabled while zoomed)
-            .pointerInput(document.id, isDrawingMode, isDualPageMode, totalPages, pageTurnMode, isFullscreen) {
-                if (isDrawingMode) return@pointerInput
+            // Double-tap 2.25x zoom toggle + edge-tap page turns + center tap HUD toggle
+            .pointerInput(document.id, isDrawingMode, isDualPageMode, isFullscreen, isScrollMode, coverAlone) {
+                if (isDrawingMode || isScrollMode) return@pointerInput
                 detectTapGestures(
                     onDoubleTap = { tapOffset ->
                         if (zoomScale > 1.08f) {
@@ -547,18 +689,16 @@ fun ReaderScreen(
                         }
                     },
                     onTap = { tapOffset ->
-                        if (zoomScale > 1.05f) {
+                        val mode = latestPageTurnMode
+                        val canTapTurn = mode == PageTurnMode.TAP || mode == PageTurnMode.BOTH
+                        if (tapOffset.y < with(density) { 60.dp.toPx() }) {
                             isHudVisible = !isHudVisible
+                        } else if (zoomScale <= 1.05f && canTapTurn && tapOffset.x < size.width * 0.22f) {
+                            latestTurnPage(latestIsRtl)
+                        } else if (zoomScale <= 1.05f && canTapTurn && tapOffset.x > size.width * 0.78f) {
+                            latestTurnPage(!latestIsRtl)
                         } else {
-                            val canTapTurn = pageTurnMode == PageTurnMode.TAP || pageTurnMode == PageTurnMode.BOTH
-                            val x = tapOffset.x
-                            if (canTapTurn && x < size.width * 0.22f) {
-                                if (currentPage > 1) currentPage = (currentPage - pageStep).coerceAtLeast(1)
-                            } else if (canTapTurn && x > size.width * 0.78f) {
-                                if (currentPage < totalPages) currentPage = (currentPage + pageStep).coerceAtMost(totalPages)
-                            } else {
-                                isHudVisible = !isHudVisible
-                            }
+                            isHudVisible = !isHudVisible
                         }
                     }
                 )
@@ -616,6 +756,18 @@ fun ReaderScreen(
                     }
                 }
 
+                isScrollMode -> {
+                    key(document.id) {
+                        ContinuousDocumentReader(
+                            totalPages = totalPages, currentPage = currentPage,
+                            renderKey = listOf(pdfRenderer, epubPages, isAppDark, userInvertOverride, retryToken),
+                            loadPage = { loadCompositePage(it) },
+                            onPageVisible = { currentPage = it },
+                            annotationStore = annotationStore, documentId = document.id,
+                            isInverted = effectiveInvert,
+                        )
+                    }
+                }
                 isDualPageMode && displayedRightPage != null -> {
                     Row(
                         modifier = Modifier.fillMaxSize(),
@@ -633,9 +785,14 @@ fun ReaderScreen(
                             strokes = pageStrokesMap[displayedLeftPage].orEmpty(),
                             onStrokesChanged = { updated ->
                                 pageStrokesMap = pageStrokesMap + (displayedLeftPage to updated)
-                                annotationStore?.saveStrokes(document.id, displayedLeftPage, updated)
+                                val targetPage = displayedLeftPage
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    annotationStore?.saveStrokes(document.id, targetPage, updated)
+                                }
                             },
-                            modifier = Modifier.weight(1f).fillMaxHeight()
+                            modifier = Modifier.weight(1f).fillMaxHeight().graphicsLayer {
+                                translationX = if (isRtl) size.width + with(density) { 18.dp.toPx() } else 0f
+                            }
                         )
                         Box(
                             modifier = Modifier
@@ -654,9 +811,14 @@ fun ReaderScreen(
                             strokes = pageStrokesMap[displayedRightPage].orEmpty(),
                             onStrokesChanged = { updated ->
                                 pageStrokesMap = pageStrokesMap + (displayedRightPage to updated)
-                                annotationStore?.saveStrokes(document.id, displayedRightPage, updated)
+                                val targetPage = displayedRightPage
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    annotationStore?.saveStrokes(document.id, targetPage, updated)
+                                }
                             },
-                            modifier = Modifier.weight(1f).fillMaxHeight()
+                            modifier = Modifier.weight(1f).fillMaxHeight().graphicsLayer {
+                                translationX = if (isRtl) -size.width - with(density) { 18.dp.toPx() } else 0f
+                            }
                         )
                     }
                 }
@@ -673,12 +835,20 @@ fun ReaderScreen(
                         strokes = pageStrokesMap[displayedLeftPage].orEmpty(),
                         onStrokesChanged = { updated ->
                             pageStrokesMap = pageStrokesMap + (displayedLeftPage to updated)
-                            annotationStore?.saveStrokes(document.id, displayedLeftPage, updated)
+                            val targetPage = displayedLeftPage
+                            coroutineScope.launch(Dispatchers.IO) {
+                                annotationStore?.saveStrokes(document.id, targetPage, updated)
+                            }
                         },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
             }
+        }
+
+        if (isScrollMode && !isHudVisible) {
+            Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(48.dp)
+                .pointerInput(Unit) { detectTapGestures(onTap = { isHudVisible = true }) })
         }
 
         // Auto-Hiding Top HUD
@@ -727,9 +897,19 @@ fun ReaderScreen(
                         IconButton(
                             onClick = {
                                 if (annotationStore != null) {
-                                    isCurrentPageBookmarked = annotationStore.toggleBookmark(document.id, currentPage)
-                                    val msg = if (isCurrentPageBookmarked) "Page $currentPage bookmarked" else "Bookmark removed"
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    val pageToToggle = currentPage
+                                    coroutineScope.launch {
+                                        val nowBookmarked = withContext(Dispatchers.IO) {
+                                            annotationStore.toggleBookmark(document.id, pageToToggle)
+                                        }
+                                        bookmarkedPages = if (nowBookmarked) {
+                                            bookmarkedPages + pageToToggle
+                                        } else {
+                                            bookmarkedPages - pageToToggle
+                                        }
+                                        val msg = if (nowBookmarked) "Page $pageToToggle bookmarked" else "Bookmark removed"
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
                         ) {
@@ -745,7 +925,9 @@ fun ReaderScreen(
                         // Fit Width / Fit Page Toggle (matches Docker btnFitToggle)
                         IconButton(
                             onClick = {
-                                fitMode = if (fitMode == FitMode.FIT_PAGE) FitMode.FIT_WIDTH else FitMode.FIT_PAGE
+                                val nextFit = if (fitMode == FitMode.FIT_PAGE) FitMode.FIT_WIDTH else FitMode.FIT_PAGE
+                                fitMode = nextFit
+                                appSettings?.setDocumentReaderFlag(document.id, "fit_width", nextFit == FitMode.FIT_WIDTH)
                                 resetZoom()
                             }
                         ) {
@@ -772,6 +954,7 @@ fun ReaderScreen(
                         // Stylus / Touch Drawing Toggle
                         IconButton(
                             onClick = {
+                                if (isScrollMode) readingMode = "paged"
                                 isDrawingMode = !isDrawingMode
                                 if (isDrawingMode) resetZoom()
                             },
@@ -798,6 +981,45 @@ fun ReaderScreen(
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
                                 DropdownMenuItem(
+                                    text = { Text(if (isScrollMode) "Paged reading (this file)" else "Continuous scroll (this file)") },
+                                    onClick = {
+                                        val nextMode = if (isScrollMode) "paged" else "scroll"
+                                        readingMode = nextMode
+                                        appSettings?.setDocumentReadingMode(document.id, nextMode)
+                                        isDrawingMode = false
+                                        resetZoom()
+                                        showOverflowMenu = false
+                                    }
+                                )
+                                PageTurnMode.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = { Text("${if (mode == pageTurnMode) "✓ " else ""}Page turns: ${mode.name.lowercase()} (this file)") },
+                                        onClick = {
+                                            pageTurnMode = mode
+                                            appSettings?.setDocumentPageTurnMode(document.id, mode)
+                                            showOverflowMenu = false
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Right-to-left: ${if (isRtl) "On" else "Off"}") },
+                                    onClick = {
+                                        val nextRtl = !isRtl
+                                        isRtl = nextRtl
+                                        appSettings?.setDocumentReaderFlag(document.id, "rtl", nextRtl)
+                                        showOverflowMenu = false
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Cover alone: ${if (coverAlone) "On" else "Off"}") },
+                                    onClick = {
+                                        val nextCoverAlone = !coverAlone
+                                        coverAlone = nextCoverAlone
+                                        appSettings?.setDocumentReaderFlag(document.id, "cover_alone", nextCoverAlone)
+                                        showOverflowMenu = false
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Invert Page Colors: ${if (effectiveInvert) "On" else "Off"}") },
                                     leadingIcon = {
                                         Icon(
@@ -815,7 +1037,9 @@ fun ReaderScreen(
                                     leadingIcon = { Icon(Icons.Default.FitScreen, contentDescription = null) },
                                     onClick = {
                                         showOverflowMenu = false
-                                        fitMode = if (fitMode == FitMode.FIT_PAGE) FitMode.FIT_WIDTH else FitMode.FIT_PAGE
+                                        val nextFit = if (fitMode == FitMode.FIT_PAGE) FitMode.FIT_WIDTH else FitMode.FIT_PAGE
+                                        fitMode = nextFit
+                                        appSettings?.setDocumentReaderFlag(document.id, "fit_width", nextFit == FitMode.FIT_WIDTH)
                                         resetZoom()
                                     }
                                 )
@@ -832,7 +1056,9 @@ fun ReaderScreen(
                                     leadingIcon = { Icon(Icons.Default.AutoStories, contentDescription = null) },
                                     onClick = {
                                         showOverflowMenu = false
-                                        isDualPageMode = !isDualPageMode
+                                        val nextDual = !dualPagePreference
+                                        dualPagePreference = nextDual
+                                        appSettings?.setDocumentReaderFlag(document.id, "dual_page", nextDual)
                                         resetZoom()
                                     }
                                 )
@@ -901,67 +1127,137 @@ fun ReaderScreen(
             }
         }
 
-        // Bottom Navigation & Zoom Reset Pill (matches Docker reader-nav + page jump)
+        // Bottom Navigation, Interactive Page Scrubber & Zoom Reset Pill
         AnimatedVisibility(
             visible = (isHudVisible || zoomScale > 1.08f) && !isDrawingMode,
             enter = fadeIn() + slideInVertically { it },
             exit = fadeOut() + slideOutVertically { it },
-            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 16.dp)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 16.dp)
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    color = Zinc900.copy(alpha = 0.94f),
-                    contentColor = Color.White,
-                    shape = CircleShape,
-                    shadowElevation = 8.dp
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                if (isScrubbing && totalPages > 1) {
+                    Surface(
+                        color = Zinc900.copy(alpha = 0.96f),
+                        contentColor = Color.White,
+                        shape = CircleShape,
+                        shadowElevation = 6.dp
                     ) {
-                        IconButton(
-                            onClick = { if (currentPage > 1) currentPage = (currentPage - pageStep).coerceAtLeast(1) },
-                            enabled = currentPage > 1
-                        ) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = "Previous Page")
-                        }
-
-                        TextButton(onClick = { showPageJumpDialog = true }) {
-                            if (isPageRendering) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color.White
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Text(
-                                text = if (isDualPageMode && rightPage != null) "pp. $leftPage-$rightPage / $totalPages" else "Page $currentPage of $totalPages",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { if (currentPage < totalPages) currentPage = (currentPage + pageStep).coerceAtMost(totalPages) },
-                            enabled = currentPage < totalPages
-                        ) {
-                            Icon(Icons.Default.ChevronRight, contentDescription = "Next Page")
-                        }
+                        Text(
+                            text = "Page ${scrubPageIdx + 1} of $totalPages",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
                     }
                 }
 
-                if (zoomScale > 1.08f) {
-                    FilledTonalButton(
-                        onClick = { resetZoom() },
-                        shape = CircleShape
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = Zinc900.copy(alpha = 0.94f),
+                        contentColor = Color.White,
+                        shape = if (totalPages > 1) RoundedCornerShape(24.dp) else CircleShape,
+                        shadowElevation = 8.dp
                     ) {
-                        Text("${(zoomScale * 100).toInt()}% ↺", style = MaterialTheme.typography.labelMedium)
+                        Column(
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = if (totalPages > 1) 6.dp else 4.dp
+                            ),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                IconButton(
+                                    onClick = { turnPage(isRtl, hideHud = false) },
+                                    enabled = if (isRtl) currentPage < totalPages else currentPage > 1
+                                ) {
+                                    Icon(Icons.Default.ChevronLeft, contentDescription = "Previous Page")
+                                }
+
+                                TextButton(onClick = { showPageJumpDialog = true }) {
+                                    if (isPageRendering) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color.White
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    val labelText = when {
+                                        isScrubbing -> "Page ${scrubPageIdx + 1} of $totalPages"
+                                        isDualPageMode && rightPage != null -> "pp. $leftPage-$rightPage / $totalPages"
+                                        else -> "Page $currentPage of $totalPages"
+                                    }
+                                    Text(
+                                        text = labelText,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { turnPage(!isRtl, hideHud = false) },
+                                    enabled = if (isRtl) currentPage > 1 else currentPage < totalPages
+                                ) {
+                                    Icon(Icons.Default.ChevronRight, contentDescription = "Next Page")
+                                }
+                            }
+
+                            if (totalPages > 1) {
+                                val maxIdx = (totalPages - 1).coerceAtLeast(1)
+                                val activePageIdx = if (isScrubbing) scrubPageIdx else (currentPage - 1).coerceIn(0, maxIdx)
+                                val sliderValue = if (isRtl) {
+                                    (maxIdx - activePageIdx).toFloat()
+                                } else {
+                                    activePageIdx.toFloat()
+                                }
+                                Slider(
+                                    value = sliderValue,
+                                    onValueChange = { raw ->
+                                        val snapped = raw.roundToInt().coerceIn(0, maxIdx)
+                                        scrubPageIdx = if (isRtl) (maxIdx - snapped) else snapped
+                                        isScrubbing = true
+                                    },
+                                    onValueChangeFinished = {
+                                        val targetPage = (scrubPageIdx + 1).coerceIn(1, totalPages)
+                                        isScrubbing = false
+                                        currentPage = targetPage
+                                    },
+                                    valueRange = 0f..maxIdx.toFloat(),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Color.White,
+                                        activeTrackColor = Color.White.copy(alpha = 0.85f),
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                                    ),
+                                    modifier = Modifier
+                                        .widthIn(min = 210.dp, max = 320.dp)
+                                        .height(28.dp)
+                                        .padding(horizontal = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (zoomScale > 1.08f) {
+                        FilledTonalButton(
+                            onClick = { resetZoom() },
+                            shape = CircleShape
+                        ) {
+                            Text("${(zoomScale * 100).toInt()}% ↺", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
@@ -1033,7 +1329,43 @@ fun ReaderScreen(
                 tocEntries = tocEntries,
                 currentPage = currentPage,
                 onSelectPage = { currentPage = it },
-                onDismiss = { showTocDialog = false }
+                onDismiss = { showTocDialog = false },
+                bookmarkedPages = bookmarkedPages,
+                onRemoveBookmark = if (annotationStore != null) {
+                    { pageToRemove ->
+                        coroutineScope.launch {
+                            withContext(Dispatchers.IO) {
+                                if (annotationStore.isBookmarked(document.id, pageToRemove)) {
+                                    annotationStore.toggleBookmark(document.id, pageToRemove)
+                                }
+                            }
+                            bookmarkedPages = bookmarkedPages - pageToRemove
+                        }
+                    }
+                } else null,
+                highlights = docHighlights,
+                onExportHighlightsMarkdown = {
+                    coroutineScope.launch {
+                        val exported = withContext(Dispatchers.IO) {
+                            DocumentExporter.exportHighlightsMarkdown(
+                                context = context,
+                                documentTitle = document.visibleName,
+                                highlights = docHighlights.map { (idx, hl) -> (idx + 1) to hl }
+                            )
+                        }
+                        if (exported != null) {
+                            DocumentExporter.shareExportedFile(
+                                context = context,
+                                file = exported,
+                                mimeType = "text/markdown",
+                                title = "${document.visibleName} Highlights"
+                            )
+                        } else {
+                            Toast.makeText(context, "No highlights to export", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                isLoadingContents = isLoadingContents
             )
         }
 
@@ -1087,14 +1419,17 @@ private fun ReaderPageCard(
                 Modifier
             }
 
-            if (fitWidth && !isDrawingMode) {
+            // A notebook page scrolled down past its frame on the tablet is longer than a sheet: it scrolls
+            // in fit-page mode too, at the width a normal page would have.
+            val isLongPage = pageRatio < 0.7f
+            if ((fitWidth || isLongPage) && !isDrawingMode) {
+                val pageWidthModifier = if (fitWidth) Modifier.fillMaxWidth() else Modifier.width(minOf(maxWidth, maxHeight * 0.75f))
                 Box(
                     modifier = Modifier.fillMaxSize().verticalScroll(scrollState),
                     contentAlignment = Alignment.TopCenter
                 ) {
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
+                        modifier = pageWidthModifier
                             .aspectRatio(pageRatio)
                             .then(pageBorderModifier)
                     ) {
@@ -1186,4 +1521,75 @@ internal fun isArtworkOrComicBitmap(bmp: Bitmap): Boolean {
     val whiteFraction = whitePaper.toFloat() / total
     val colorFraction = colorful.toFloat() / total
     return whiteFraction < 0.55f || colorFraction > 0.18f
+}
+
+
+internal fun readerSpreadStart(page: Int, dual: Boolean, coverAlone: Boolean): Int {
+    if (!dual || (coverAlone && page == 1)) return page
+    val first = if (coverAlone) 2 else 1
+    return first + ((page - first) / 2) * 2
+}
+
+internal fun nextPageAfterTurn(
+    currentPage: Int,
+    totalPages: Int,
+    forward: Boolean,
+    isDualPageMode: Boolean,
+    coverAlone: Boolean
+): Int {
+    val safeTotal = totalPages.coerceAtLeast(1)
+    val safeCurrent = currentPage.coerceIn(1, safeTotal)
+    val curLeft = readerSpreadStart(safeCurrent, isDualPageMode, coverAlone)
+    val curRight = if (!isDualPageMode || (coverAlone && curLeft == 1)) null else (curLeft + 1).takeIf { it <= safeTotal }
+    val next = if (forward) (curRight ?: curLeft) + 1 else curLeft - 1
+    return readerSpreadStart(next.coerceIn(1, safeTotal), isDualPageMode, coverAlone)
+}
+
+@Composable
+private fun ContinuousDocumentReader(
+    totalPages: Int, currentPage: Int, renderKey: Any,
+    loadPage: suspend (Int) -> Bitmap?, onPageVisible: (Int) -> Unit,
+    annotationStore: AnnotationStore?, documentId: String, isInverted: Boolean,
+) {
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentPage - 1).coerceIn(0, totalPages - 1))
+    val reportPage by rememberUpdatedState(onPageVisible)
+    LaunchedEffect(currentPage) {
+        if (!listState.isScrollInProgress && listState.firstVisibleItemIndex != currentPage - 1) {
+            listState.scrollToItem((currentPage - 1).coerceIn(0, totalPages - 1))
+        }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex }.distinctUntilChanged().collect { reportPage(it + 1) }
+    }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(totalPages, key = { it }) { index ->
+            var bitmap by remember(index, renderKey) { mutableStateOf<Bitmap?>(null) }
+            var failed by remember(index, renderKey) { mutableStateOf(false) }
+            var retry by remember(index) { mutableIntStateOf(0) }
+            val strokes by produceState<List<DrawnStroke>>(initialValue = emptyList(), documentId, index, annotationStore) {
+                value = if (annotationStore != null) {
+                    withContext(Dispatchers.IO) { annotationStore.loadStrokes(documentId, index + 1) }
+                } else {
+                    emptyList()
+                }
+            }
+            LaunchedEffect(index, renderKey, retry) {
+                failed = false
+                try { bitmap = loadPage(index + 1); failed = bitmap == null }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { failed = true }
+            }
+            val image = bitmap
+            val ratio = image?.let { it.width.toFloat() / it.height } ?: 0.75f
+            Box(Modifier.fillMaxWidth().aspectRatio(ratio), contentAlignment = Alignment.Center) {
+                if (image != null) {
+                    Image(image.asImageBitmap(), "Page ${index + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+                    DrawingCanvas(isDarkMode = isInverted, isDrawingEnabled = false, strokes = strokes,
+                        onStrokesChanged = {}, modifier = Modifier.matchParentSize())
+                } else if (failed) {
+                    TextButton(onClick = { retry++ }) { Text("Page ${index + 1} unavailable — Retry") }
+                } else CircularProgressIndicator()
+            }
+        }
+    }
 }

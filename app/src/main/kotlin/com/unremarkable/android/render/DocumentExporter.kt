@@ -14,6 +14,7 @@ import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.ui.components.DrawnStroke
 import com.unremarkable.core.cloud.BlobStore
 import com.unremarkable.core.model.DocumentItem
+import com.unremarkable.core.render.Highlight
 import com.unremarkable.core.render.RmBinaryParser
 import com.unremarkable.core.render.RmPalette
 import com.unremarkable.core.render.ToolType
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
 
 object DocumentExporter {
 
@@ -47,34 +49,54 @@ object DocumentExporter {
 
             for (pageIdx in 0 until totalPages) {
                 val pageNum = pageIdx + 1
-                val pageRef = document.pages.getOrNull(pageIdx)
-                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create()
-                val page = pdfDoc.startPage(pageInfo)
-                val canvas = page.canvas
 
-                // Locate cached .rm page scene if present
+                // Locate cached .rm page scene & pasted-image resolver if present
                 val rmHash = resolveRmBlobHash(document, pageIdx)
                 val rmPage = rmHash?.let { blobStore?.getBlob(it) }?.let { RmBinaryParser.parse(it) }
+                val imageResolver = buildPageImageResolver(document, pageIdx, blobStore)
 
                 val pdfIdx = resolvePdfPageIndex(document, pageIdx)
-                if (pdfRenderer != null && pdfIdx in 0 until pdfRenderer.pageCount) {
-                    val baseBmp = pdfRenderer.renderPage(pdfIdx, pageW, pageH)
-                    canvas.drawBitmap(baseBmp, 0f, 0f, null)
-                    baseBmp.recycle()
-                    if (rmPage != null) {
-                        RmPageCanvasRenderer.drawRmOverlay(canvas, rmPage, darkMode = false, targetWidth = pageW, targetHeight = pageH)
-                    }
+                val isPdfPage = pdfRenderer != null && pdfIdx in 0 until pdfRenderer.pageCount
+                val pageBitmap = if (isPdfPage) {
+                    pdfRenderer!!.renderPage(pdfIdx, pageW, pageH)
                 } else {
-                    val notebookBmp = RmPageCanvasRenderer.renderNotebookPage(rmPage, darkMode = false, targetWidth = pageW, targetHeight = pageH)
-                    canvas.drawBitmap(notebookBmp, 0f, 0f, null)
-                    notebookBmp.recycle()
+                    RmPageCanvasRenderer.renderNotebookPage(
+                        rmPage = rmPage,
+                        darkMode = false,
+                        targetWidth = pageW,
+                        targetHeight = pageH,
+                        extendLongPages = true,
+                        imageResolver = imageResolver
+                    )
                 }
 
-                // Draw local Android touch/stylus annotations
-                val strokes = annotationStore?.loadStrokes(document.id, pageNum).orEmpty()
-                drawStrokesToCanvas(canvas, strokes, pageW)
+                try {
+                    val outW = pageBitmap.width.coerceAtLeast(1)
+                    val outH = pageBitmap.height.coerceAtLeast(1)
+                    val pageInfo = PdfDocument.PageInfo.Builder(outW, outH, pageNum).create()
+                    val page = pdfDoc.startPage(pageInfo)
+                    val canvas = page.canvas
 
-                pdfDoc.finishPage(page)
+                    canvas.drawBitmap(pageBitmap, 0f, 0f, null)
+                    if (isPdfPage && rmPage != null) {
+                        RmPageCanvasRenderer.drawRmOverlay(
+                            canvas = canvas,
+                            rmPage = rmPage,
+                            darkMode = false,
+                            targetWidth = outW,
+                            targetHeight = outH,
+                            imageResolver = imageResolver
+                        )
+                    }
+
+                    // Draw local Android touch/stylus annotations scaled to actual page dimensions
+                    val strokes = annotationStore?.loadStrokes(document.id, pageNum).orEmpty()
+                    drawStrokesToCanvas(canvas, strokes, outW, outH)
+
+                    pdfDoc.finishPage(page)
+                } finally {
+                    if (!pageBitmap.isRecycled) pageBitmap.recycle()
+                }
             }
 
             FileOutputStream(outputFile).use { out ->
@@ -96,7 +118,8 @@ object DocumentExporter {
         if (document.pages.isEmpty()) return pageIdx
         val hasExplicitRedir = document.pages.any { it.redir >= 0 }
         if (!hasExplicitRedir) return pageIdx
-        return document.pages.getOrNull(pageIdx)?.redir ?: -1
+        if (pageIdx >= document.pages.size) return pageIdx
+        return document.pages[pageIdx].redir
     }
 
     fun resolveRmBlobHash(document: DocumentItem, pageIdx: Int): String? {
@@ -110,11 +133,84 @@ object DocumentExporter {
         return rmEntries.getOrNull(pageIdx)?.value
     }
 
-    private fun drawStrokesToCanvas(canvas: Canvas, strokes: List<DrawnStroke>, width: Int) {
+    fun buildPageImageResolver(
+        document: DocumentItem,
+        pageIdx: Int,
+        blobStore: BlobStore?
+    ): ((String) -> ByteArray?)? {
+        if (blobStore == null) return null
+        val pageId = document.pages.getOrNull(pageIdx)?.pageId
+        return { fileName ->
+            val directKey = if (!pageId.isNullOrBlank()) "${document.id}/$pageId/$fileName" else null
+            val hash = directKey?.let { document.subfiles[it] }
+                ?: document.subfiles.entries.firstOrNull { (k, _) ->
+                    (!pageId.isNullOrBlank() && k.endsWith("/$pageId/$fileName")) ||
+                        k.endsWith("/$fileName") || k == fileName
+                }?.value
+            hash?.let { blobStore.getBlob(it) }
+        }
+    }
+
+    fun formatHighlightsMarkdown(
+        documentTitle: String,
+        highlights: List<Pair<Int, Highlight>>
+    ): String? {
+        val valid = highlights.filter { it.second.text.isNotBlank() }
+        if (valid.isEmpty()) return null
+
+        val displayTitle = documentTitle.ifBlank { "Document" }
+        val sb = StringBuilder()
+        sb.append("# ").append(displayTitle).append(" — Highlights\n")
+
+        val grouped = valid.groupBy({ it.first }, { it.second }).toSortedMap()
+        for ((pageNum, pageHighlights) in grouped) {
+            sb.append("\n## Page ").append(pageNum).append("\n\n")
+            for (hl in pageHighlights) {
+                for (line in hl.text.trim().lines()) {
+                    sb.append("> ").append(line.trimEnd()).append("\n")
+                }
+                sb.append("\n")
+            }
+        }
+        return sb.toString()
+    }
+
+    internal fun strokeScaleFor(stroke: DrawnStroke, width: Int, height: Int): Pair<Float, Float> {
+        val isNormalized = stroke.points.all { it.x <= 1.5f && it.y <= 1.5f }
+        return if (isNormalized) width.toFloat() to height.toFloat() else 1f to 1f
+    }
+
+    fun exportHighlightsMarkdown(
+        context: Context,
+        documentTitle: String,
+        highlights: List<Pair<Int, Highlight>>
+    ): File? {
+        val markdown = formatHighlightsMarkdown(documentTitle, highlights) ?: return null
+
+        val safeTitle = documentTitle
+            .filter { it.isLetterOrDigit() || it == ' ' || it == '_' || it == '-' }
+            .trim()
+            .ifBlank { "Document" }
+
+        return try {
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val fileName = "${safeTitle}_highlights.md"
+            val outputFile = File(exportDir, fileName)
+            outputFile.writeText(markdown, StandardCharsets.UTF_8)
+            saveCopyToPublicDownloads(context, outputFile, fileName, "text/markdown")
+            outputFile
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun drawStrokesToCanvas(canvas: Canvas, strokes: List<DrawnStroke>, width: Int, height: Int) {
         if (strokes.isEmpty()) return
 
+        val path = android.graphics.Path()
         for (stroke in strokes) {
             if (stroke.points.size < 2) continue
+            val (sx, sy) = strokeScaleFor(stroke, width, height)
             val rgba = RmPalette.getColor(stroke.color.value, darkMode = false)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = rgba.toArgbInt(stroke.opacity)
@@ -124,10 +220,10 @@ object DocumentExporter {
                 strokeJoin = Paint.Join.ROUND
             }
 
-            val path = android.graphics.Path()
-            path.moveTo(stroke.points[0].x, stroke.points[0].y)
+            path.reset()
+            path.moveTo(stroke.points[0].x * sx, stroke.points[0].y * sy)
             for (i in 1 until stroke.points.size) {
-                path.lineTo(stroke.points[i].x, stroke.points[i].y)
+                path.lineTo(stroke.points[i].x * sx, stroke.points[i].y * sy)
             }
             canvas.drawPath(path, paint)
         }

@@ -1,8 +1,13 @@
 package com.unremarkable.android.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -12,11 +17,21 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.unremarkable.android.storage.AccentColorPreset
 import com.unremarkable.android.storage.AppSettings
 import com.unremarkable.android.storage.PageTurnMode
 import com.unremarkable.android.storage.ThemeMode
+import com.unremarkable.android.ui.theme.computeOnAccentColor
+import com.unremarkable.android.ui.theme.normalizeAccentHex
+import com.unremarkable.android.ui.theme.parseHexColorOrNull
+import com.unremarkable.android.ui.theme.resolveAccentColors
+import com.unremarkable.android.update.RemoteReleaseInfo
 import com.unremarkable.core.model.DeviceProfile
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -33,13 +48,39 @@ fun SettingsScreen(
     onForceResync: () -> Unit,
     onClearCache: () -> Unit,
     onThemeChanged: (ThemeMode) -> Unit = {},
+    onExperimentalMacUiChanged: (Boolean) -> Unit = {},
+    onAccentColorChanged: (AccentColorPreset, String) -> Unit = { _, _ -> },
+    defaultReadingMode: String = appSettings.defaultReadingMode,
+    onDefaultReadingModeChange: (String) -> Unit = {},
+    tasksNotebookSyncEnabled: Boolean = appSettings.tasksNotebookSyncEnabled,
+    onTasksNotebookSyncChange: (Boolean) -> Unit = {},
+    installedVersionName: String = "1.2.0",
+    availableUpdate: RemoteReleaseInfo? = null,
+    isCheckingUpdate: Boolean = false,
+    isDownloadingUpdate: Boolean = false,
+    updateProgress: Float = 0f,
+    updateStatusMessage: String? = null,
+    onCheckForUpdate: () -> Unit = {},
+    onDownloadAndInstallUpdate: () -> Unit = {},
+    hasTestData: Boolean = false,
+    testDataDocCount: Int = 0,
+    testDataTaskCount: Int = 0,
+    isPopulatingTestData: Boolean = false,
+    onPopulateTestData: () -> Unit = {},
+    onClearTestData: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showUnpairDialog by remember { mutableStateOf(false) }
+    var showCustomAccentDialog by remember { mutableStateOf(false) }
     var currentTheme by remember { mutableStateOf(appSettings.themeMode) }
+    var experimentalMacUi by remember { mutableStateOf(appSettings.experimentalMacUi) }
+    var currentAccentPreset by remember { mutableStateOf(appSettings.accentColorPreset) }
+    var currentCustomAccentHex by remember { mutableStateOf(normalizeAccentHex(appSettings.customAccentHex)) }
     var currentProfile by remember { mutableStateOf(appSettings.defaultDeviceProfile) }
     var autoSync by remember { mutableStateOf(appSettings.autoSyncOnStart) }
     var currentPageTurnMode by remember { mutableStateOf(appSettings.pageTurnMode) }
+    var currentReadingMode by remember(defaultReadingMode) { mutableStateOf(defaultReadingMode) }
+    var currentTasksSyncEnabled by remember(tasksNotebookSyncEnabled) { mutableStateOf(tasksNotebookSyncEnabled) }
 
     BackHandler(onBack = onBack)
 
@@ -159,6 +200,178 @@ fun SettingsScreen(
                             Text("Warm Paper")
                         }
                     }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                    // Accent Colour Picker (applies across Normal UI and Experimental Column Rules UI)
+                    val isDarkPreview = currentTheme != ThemeMode.LIGHT
+                    val resolvedActiveAccent = remember(currentAccentPreset, currentCustomAccentHex, isDarkPreview, experimentalMacUi) {
+                        resolveAccentColors(
+                            preset = currentAccentPreset,
+                            customHex = currentCustomAccentHex,
+                            darkTheme = isDarkPreview,
+                            experimentalUi = experimentalMacUi
+                        )
+                    }
+                    val resolvedMacPreviewAccent = remember(currentAccentPreset, currentCustomAccentHex, isDarkPreview) {
+                        resolveAccentColors(
+                            preset = currentAccentPreset,
+                            customHex = currentCustomAccentHex,
+                            darkTheme = isDarkPreview,
+                            experimentalUi = true
+                        ).accent
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Accent Colour",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Applies to buttons, tabs, switches, and highlights across both standard and experimental views.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            color = resolvedActiveAccent.accent.copy(alpha = 0.16f),
+                            contentColor = resolvedActiveAccent.accent,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, resolvedActiveAccent.accent)
+                        ) {
+                            Text(
+                                text = if (currentAccentPreset == AccentColorPreset.CUSTOM) currentCustomAccentHex else currentAccentPreset.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        AccentColorPreset.entries.forEach { preset ->
+                            val selected = currentAccentPreset == preset
+                            val swatchColor = remember(preset, currentCustomAccentHex, isDarkPreview) {
+                                resolveAccentColors(
+                                    preset = preset,
+                                    customHex = currentCustomAccentHex,
+                                    darkTheme = isDarkPreview,
+                                    experimentalUi = false
+                                ).accent
+                            }
+                            Surface(
+                                color = if (selected) resolvedActiveAccent.accent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.background,
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) resolvedActiveAccent.accent else MaterialTheme.colorScheme.outline
+                                ),
+                                modifier = Modifier.clickable {
+                                    if (preset == AccentColorPreset.CUSTOM) {
+                                        showCustomAccentDialog = true
+                                    } else {
+                                        currentAccentPreset = preset
+                                        appSettings.accentColorPreset = preset
+                                        onAccentColorChanged(preset, currentCustomAccentHex)
+                                    }
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val dotModifier = Modifier
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                                    when (preset) {
+                                        AccentColorPreset.DEFAULT -> {
+                                            val defaultLeft = if (isDarkPreview) Color(0xFFF5F4EF) else Color(0xFF181816)
+                                            val defaultRight = if (isDarkPreview) Color(0xFFFF4D94) else Color(0xFFE0006B)
+                                            Box(
+                                                modifier = dotModifier.background(
+                                                    Brush.linearGradient(listOf(defaultLeft, defaultLeft, defaultRight, defaultRight))
+                                                )
+                                            )
+                                        }
+                                        AccentColorPreset.CUSTOM -> {
+                                            val customBrush = if (selected) {
+                                                Brush.linearGradient(listOf(swatchColor, swatchColor))
+                                            } else {
+                                                Brush.sweepGradient(
+                                                    listOf(
+                                                        Color(0xFFFF4D94),
+                                                        Color(0xFFFBBF24),
+                                                        Color(0xFF34D399),
+                                                        Color(0xFF5B9BFF),
+                                                        Color(0xFFA78BFA),
+                                                        Color(0xFFFF4D94)
+                                                    )
+                                                )
+                                            }
+                                            Box(modifier = dotModifier.background(customBrush))
+                                        }
+                                        else -> {
+                                            Box(modifier = dotModifier.background(swatchColor))
+                                        }
+                                    }
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                    // Experimental Mac UI ("Column Rules") Toggle with Mini Swatch
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ColumnRulesMiniSwatch(
+                            isDark = isDarkPreview,
+                            accentColor = resolvedMacPreviewAccent
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Experimental UI (Column Rules)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Mac app style: 1px hairline column rules, square covers, monospace chrome, customizable accent, and today & tablet panes.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = experimentalMacUi,
+                            onCheckedChange = { enabled ->
+                                experimentalMacUi = enabled
+                                appSettings.experimentalMacUi = enabled
+                                onExperimentalMacUiChanged(enabled)
+                            }
+                        )
+                    }
                 }
             }
 
@@ -219,6 +432,44 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                    Text(
+                        text = "Default Reading Mode",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Choose how documents open by default unless overridden per file.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = currentReadingMode == "paged",
+                            onClick = {
+                                currentReadingMode = "paged"
+                                appSettings.defaultReadingMode = "paged"
+                                onDefaultReadingModeChange("paged")
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                        ) {
+                            Text("Paged")
+                        }
+                        SegmentedButton(
+                            selected = currentReadingMode == "scroll",
+                            onClick = {
+                                currentReadingMode = "scroll"
+                                appSettings.defaultReadingMode = "scroll"
+                                onDefaultReadingModeChange("scroll")
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                        ) {
+                            Text("Continuous scroll")
+                        }
+                    }
                 }
             }
 
@@ -231,17 +482,31 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val profiles = listOf(DeviceProfile.PAPER_PRO, DeviceProfile.RM2, DeviceProfile.RM1)
+                    val profiles = listOf(
+                        DeviceProfile.PAPER_PRO,
+                        DeviceProfile.PAPER_PRO_MOVE,
+                        DeviceProfile.RM2,
+                        DeviceProfile.RM1
+                    )
                     profiles.forEach { profile ->
+                        val profileLabel = if (profile == DeviceProfile.PAPER_PRO_MOVE) {
+                            "reMarkable Paper Pro Move"
+                        } else {
+                            profile.displayName
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable {
+                                    currentProfile = profile
+                                    appSettings.defaultDeviceProfile = profile
+                                }
                                 .padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
-                                Text(profile.displayName, style = MaterialTheme.typography.bodyMedium)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(profileLabel, style = MaterialTheme.typography.bodyMedium)
                                 Text(
                                     "${profile.width}×${profile.height} (${if (profile.isColor) "Color Canvas" else "Monochrome"})",
                                     style = MaterialTheme.typography.labelSmall,
@@ -260,7 +525,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Synchronization & Cache
+            // 5. Synchronization & Cache
             Text("Sync & Storage Cache", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -277,7 +542,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Auto-sync on startup", style = MaterialTheme.typography.bodyMedium)
                             Text(
                                 "Checks for new notes when app opens",
@@ -285,11 +550,38 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        Spacer(Modifier.width(12.dp))
                         Switch(
                             checked = autoSync,
                             onCheckedChange = {
                                 autoSync = it
                                 appSettings.autoSyncOnStart = it
+                            }
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Sync Tasks from 'Tasks' notebook", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "When off, Un-remarkable won't pull tasks from the tablet's Tasks notebook so another app can manage it",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = currentTasksSyncEnabled,
+                            onCheckedChange = { enabled ->
+                                currentTasksSyncEnabled = enabled
+                                appSettings.tasksNotebookSyncEnabled = enabled
+                                onTasksNotebookSyncChange(enabled)
                             }
                         )
                     }
@@ -327,6 +619,148 @@ fun SettingsScreen(
                 }
             }
 
+            // 5. App Updates Section
+            Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(12.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (availableUpdate != null) {
+                                    "Update Ready: v${availableUpdate.versionName}"
+                                } else {
+                                    "Installed: v$installedVersionName"
+                                },
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = updateStatusMessage ?: if (availableUpdate != null) {
+                                    availableUpdate.notes.ifBlank { "A newer build is ready to install." }
+                                } else {
+                                    "Check for newer builds from your distribution server."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = onCheckForUpdate,
+                            enabled = !isCheckingUpdate && !isDownloadingUpdate
+                        ) {
+                            if (isCheckingUpdate) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text("Check")
+                            }
+                        }
+                    }
+
+                    if (isDownloadingUpdate) {
+                        LinearProgressIndicator(
+                            progress = { updateProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            gapSize = 0.dp,
+                            drawStopIndicator = {}
+                        )
+                    } else if (availableUpdate != null) {
+                        val sizeMb = if (availableUpdate.size > 0L) {
+                            String.format(java.util.Locale.US, " (%.1f MB)", availableUpdate.size / (1024f * 1024f))
+                        } else ""
+                        Button(
+                            onClick = onDownloadAndInstallUpdate,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Download & Install Update$sizeMb")
+                        }
+                    }
+                }
+            }
+
+            // 6. Developer & Test Data Section
+            Text("Developer & Test Data", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (hasTestData) {
+                                "Test Data Loaded ($testDataDocCount items • $testDataTaskCount tasks)"
+                            } else {
+                                "Populate App with Test Data"
+                            },
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Adds sample folders, real .rm notebooks, multi-page PDFs, an EPUB book, a full-color comic, tasks, bookmarks, and annotations. Local only — never uploaded to reMarkable Cloud.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onPopulateTestData,
+                            enabled = !isPopulatingTestData,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isPopulatingTestData) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Seeding...")
+                            } else {
+                                Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(if (hasTestData) "Reset Test Data" else "Populate Test Data")
+                            }
+                        }
+
+                        if (hasTestData) {
+                            OutlinedButton(
+                                onClick = onClearTestData,
+                                enabled = !isPopulatingTestData,
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Clear", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+
             // App info
             Column(
                 modifier = Modifier
@@ -335,7 +769,7 @@ fun SettingsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Un-remarkable for Android v1.0.0",
+                    text = "Un-remarkable for Android v$installedVersionName",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -346,6 +780,22 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    if (showCustomAccentDialog) {
+        CustomAccentColorDialog(
+            initialHex = currentCustomAccentHex,
+            onDismiss = { showCustomAccentDialog = false },
+            onConfirm = { pickedHex ->
+                val normalized = normalizeAccentHex(pickedHex)
+                currentCustomAccentHex = normalized
+                currentAccentPreset = AccentColorPreset.CUSTOM
+                appSettings.customAccentHex = normalized
+                appSettings.accentColorPreset = AccentColorPreset.CUSTOM
+                onAccentColorChanged(AccentColorPreset.CUSTOM, normalized)
+                showCustomAccentDialog = false
+            }
+        )
     }
 
     if (showUnpairDialog) {
@@ -363,11 +813,197 @@ fun SettingsScreen(
                     Text("Unpair", color = MaterialTheme.colorScheme.error)
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { showUnpairDialog = false }) {
-                    Text("Cancel")
+                dismissButton = {
+                    TextButton(onClick = { showUnpairDialog = false }) {
+                        Text("Cancel")
+                    }
                 }
+            )
+        }
+}
+
+@Composable
+private fun CustomAccentColorDialog(
+    initialHex: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val startColor = remember(initialHex) {
+        parseHexColorOrNull(initialHex) ?: Color(0xFFFF4D94)
+    }
+    val initialHsv = remember(startColor) {
+        FloatArray(3).also { android.graphics.Color.colorToHSV(startColor.toArgb(), it) }
+    }
+    var hue by remember { mutableFloatStateOf(initialHsv[0]) }
+    var sat by remember { mutableFloatStateOf(initialHsv[1].coerceAtLeast(0.15f)) }
+    var value by remember { mutableFloatStateOf(initialHsv[2].coerceAtLeast(0.25f)) }
+    var hexInput by remember { mutableStateOf(normalizeAccentHex(initialHex)) }
+
+    val previewColor = remember(hue, sat, value) {
+        Color(android.graphics.Color.HSVToColor(floatArrayOf(hue, sat, value)))
+    }
+    val previewOnColor = remember(previewColor) { computeOnAccentColor(previewColor) }
+
+    fun syncHexFromHsv(h: Float, s: Float, v: Float) {
+        val rgb = android.graphics.Color.HSVToColor(floatArrayOf(h, s, v)) and 0xFFFFFF
+        hexInput = String.format("#%06X", rgb)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Custom Accent Colour") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Surface(
+                    color = previewColor,
+                    contentColor = previewOnColor,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Accent Preview", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(hexInput, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Hue (${hue.toInt()}°)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Slider(
+                        value = hue,
+                        onValueChange = {
+                            hue = it
+                            syncHexFromHsv(hue, sat, value)
+                        },
+                        valueRange = 0f..360f
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Saturation (${(sat * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Slider(
+                        value = sat,
+                        onValueChange = {
+                            sat = it
+                            syncHexFromHsv(hue, sat, value)
+                        },
+                        valueRange = 0f..1f
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Brightness (${(value * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Slider(
+                        value = value,
+                        onValueChange = {
+                            value = it
+                            syncHexFromHsv(hue, sat, value)
+                        },
+                        valueRange = 0.2f..1f
+                    )
+                }
+
+                OutlinedTextField(
+                    value = hexInput,
+                    onValueChange = { raw ->
+                        val trimmed = raw.take(7)
+                        hexInput = trimmed
+                        parseHexColorOrNull(trimmed)?.let { parsed ->
+                            val hsv = FloatArray(3)
+                            android.graphics.Color.colorToHSV(parsed.toArgb(), hsv)
+                            hue = hsv[0]
+                            sat = hsv[1]
+                            value = hsv[2]
+                        }
+                    },
+                    label = { Text("Hex Colour (#RRGGBB)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-        )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val finalHex = parseHexColorOrNull(hexInput)?.let { normalizeAccentHex(hexInput) }
+                        ?: String.format("#%06X", previewColor.toArgb() and 0xFFFFFF)
+                    onConfirm(finalHex)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = previewColor,
+                    contentColor = previewOnColor
+                )
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ColumnRulesMiniSwatch(
+    isDark: Boolean,
+    accentColor: Color = if (isDark) Color(0xFFFF4D94) else Color(0xFFE0006B)
+) {
+    val bg = if (isDark) Color(0xFF0B0B0C) else Color(0xFFFFFFFF)
+    val line = if (isDark) Color(0xFF26272A) else Color(0xFFE3E3E3)
+    val border = if (isDark) Color(0xFF4A4B4F) else Color(0xFFBDBDBD)
+
+    Row(
+        modifier = Modifier
+            .size(width = 56.dp, height = 38.dp)
+            .background(bg)
+            .border(1.dp, border)
+    ) {
+        // Main library column (2fr) with customizable accent bar
+        Box(
+            modifier = Modifier
+                .weight(2f)
+                .fillMaxHeight()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 7.dp)
+                    .height(1.dp)
+                    .background(line)
+            )
+            Box(
+                modifier = Modifier
+                    .padding(start = 4.dp, top = 12.dp)
+                    .size(width = 14.dp, height = 5.dp)
+                    .background(accentColor)
+            )
+        }
+        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(line))
+        // Today column (1fr)
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 7.dp)
+                    .height(1.dp)
+                    .background(line)
+            )
+        }
+        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(line))
+        // Tablet column (1fr)
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 7.dp)
+                    .height(1.dp)
+                    .background(line)
+            )
+        }
     }
 }

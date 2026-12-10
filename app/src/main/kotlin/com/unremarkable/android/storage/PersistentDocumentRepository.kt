@@ -10,21 +10,33 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.UUID
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class PersistentDocumentRepository(
     private val docFile: File,
-    private val prefs: SharedPreferences? = null
+    private val prefs: SharedPreferences? = null,
+    private val persistAsync: Boolean = false
 ) : SyncRepository {
 
     constructor(context: Context) : this(
         docFile = File(context.filesDir, "library_documents.json"),
-        prefs = context.getSharedPreferences("rm_sync_state", Context.MODE_PRIVATE)
+        prefs = context.getSharedPreferences("rm_sync_state", Context.MODE_PRIVATE),
+        persistAsync = true
     )
 
     private val lock = Any()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val docsMap = mutableMapOf<String, DocumentItem>()
     private val pendingPageSyncIds = mutableSetOf<String>()
+    private val ioExecutor: ExecutorService? = if (persistAsync) {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "repo-disk-writer").apply { isDaemon = true }
+        }
+    } else {
+        null
+    }
 
     @Volatile
     private var localRootHash: String = ""
@@ -54,15 +66,24 @@ class PersistentDocumentRepository(
         }
     }
 
-    private fun persistToDisk() {
-        val parent = docFile.parentFile
-        if (parent != null && !parent.exists()) {
-            parent.mkdirs()
+    private fun saveToDisk(snapshot: List<DocumentItem>) {
+        val executor = ioExecutor
+        if (executor != null) {
+            executor.execute { writeSnapshotToDisk(snapshot) }
+        } else {
+            writeSnapshotToDisk(snapshot)
         }
-        val tmpFile = File(parent ?: File("."), "${docFile.name}.tmp")
+    }
+
+    private fun writeSnapshotToDisk(snapshot: List<DocumentItem>) {
+        val parent = (docFile.parentFile ?: File(".")).apply {
+            if (!exists()) {
+                mkdirs()
+            }
+        }
+        val tmpFile = File.createTempFile("${docFile.name}.", ".tmp", parent)
         try {
-            val list = synchronized(lock) { docsMap.values.toList() }
-            val text = json.encodeToString(list)
+            val text = json.encodeToString(snapshot)
             tmpFile.writeText(text, StandardCharsets.UTF_8)
             try {
                 Files.move(
@@ -84,6 +105,16 @@ class PersistentDocumentRepository(
         }
     }
 
+    /** Wait for any queued async disk writes to complete. */
+    fun flush() {
+        val executor = ioExecutor ?: return
+        try {
+            executor.submit {}.get()
+        } catch (_: Exception) {
+            // Ignore flush interruption/execution errors
+        }
+    }
+
     override fun getLocalRootHash(): String = synchronized(lock) {
         localRootHash
     }
@@ -93,52 +124,139 @@ class PersistentDocumentRepository(
     }
 
     override fun saveRoot(hash: String, generation: Long) {
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             localRootHash = hash
             localGeneration = generation
             prefs?.edit()
                 ?.putString("root_hash", hash)
                 ?.putLong("generation", generation)
                 ?.apply()
-            persistToDisk()
+            docsMap.values.toList()
         }
+        saveToDisk(snapshot)
     }
 
     override fun upsertDocument(doc: DocumentItem) {
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             docsMap[doc.id] = doc
-            persistToDisk()
+            docsMap.values.toList()
         }
+        saveToDisk(snapshot)
     }
 
     override fun upsertDocuments(docs: List<DocumentItem>) {
         if (docs.isEmpty()) return
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             for (doc in docs) {
                 docsMap[doc.id] = doc
             }
-            persistToDisk()
+            docsMap.values.toList()
         }
+        saveToDisk(snapshot)
     }
 
     override fun markDocumentDeleted(id: String) {
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             val existing = docsMap[id] ?: return
             docsMap[id] = existing.copy(deleted = true)
-            persistToDisk()
+            docsMap.values.toList()
         }
+        saveToDisk(snapshot)
+    }
+
+    override fun markDocumentsDeleted(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val snapshot = synchronized(lock) {
+            var changed = false
+            for (id in ids) {
+                val existing = docsMap[id] ?: continue
+                if (!existing.deleted) {
+                    docsMap[id] = existing.copy(deleted = true)
+                    changed = true
+                }
+            }
+            if (!changed) return
+            docsMap.values.toList()
+        }
+        saveToDisk(snapshot)
+    }
+
+    override fun moveDocuments(ids: Collection<String>, newParentId: String) {
+        if (ids.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val snapshot = synchronized(lock) {
+            var changed = false
+            for (id in ids) {
+                val existing = docsMap[id] ?: continue
+                if (!existing.deleted && existing.parent != newParentId) {
+                    docsMap[id] = existing.copy(parent = newParentId, lastModified = now)
+                    changed = true
+                }
+            }
+            if (!changed) return
+            docsMap.values.toList()
+        }
+        saveToDisk(snapshot)
+    }
+
+    override fun createLocalFolder(name: String, parentId: String): DocumentItem {
+        val clean = name.trim().ifEmpty { "New Folder" }
+        val folder = DocumentItem(
+            id = UUID.randomUUID().toString(),
+            visibleName = clean,
+            parent = parentId,
+            isFolder = true,
+            lastModified = System.currentTimeMillis(),
+            localOnly = true
+        )
+        val snapshot = synchronized(lock) {
+            docsMap[folder.id] = folder
+            docsMap.values.toList()
+        }
+        saveToDisk(snapshot)
+        return folder
+    }
+
+    fun restoreDocument(id: String) {
+        val snapshot = synchronized(lock) {
+            val existing = docsMap[id] ?: return
+            docsMap[id] = existing.copy(deleted = false)
+            docsMap.values.toList()
+        }
+        saveToDisk(snapshot)
+    }
+
+    fun setDocumentPinned(id: String, pinned: Boolean) {
+        val snapshot = synchronized(lock) {
+            val existing = docsMap[id] ?: return
+            docsMap[id] = existing.copy(pinned = pinned, lastModified = System.currentTimeMillis())
+            docsMap.values.toList()
+        }
+        saveToDisk(snapshot)
+    }
+
+    fun renameDocument(id: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val snapshot = synchronized(lock) {
+            val existing = docsMap[id] ?: return
+            docsMap[id] = existing.copy(visibleName = clean, lastModified = System.currentTimeMillis())
+            docsMap.values.toList()
+        }
+        saveToDisk(snapshot)
     }
 
     override fun updateLastOpenedPage(id: String, pageIndex: Int) {
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             val existing = docsMap[id] ?: return
             docsMap[id] = existing.copy(lastOpenedPage = pageIndex)
             if (!existing.localOnly) {
                 pendingPageSyncIds.add(id)
-                prefs?.edit()?.putStringSet("pending_page_syncs", pendingPageSyncIds)?.apply()
+                prefs?.edit()?.putStringSet("pending_page_syncs", pendingPageSyncIds.toSet())?.apply()
             }
-            persistToDisk()
+            docsMap.values.toList()
         }
+        saveToDisk(snapshot)
     }
 
     override fun getPendingPageSyncDocIds(): Set<String> = synchronized(lock) {
@@ -148,22 +266,23 @@ class PersistentDocumentRepository(
     override fun markPageSyncPending(id: String) {
         synchronized(lock) {
             pendingPageSyncIds.add(id)
-            prefs?.edit()?.putStringSet("pending_page_syncs", pendingPageSyncIds)?.apply()
+            prefs?.edit()?.putStringSet("pending_page_syncs", pendingPageSyncIds.toSet())?.apply()
         }
     }
 
     override fun clearPageSyncPending(id: String) {
         synchronized(lock) {
             pendingPageSyncIds.remove(id)
-            prefs?.edit()?.putStringSet("pending_page_syncs", pendingPageSyncIds)?.apply()
+            prefs?.edit()?.putStringSet("pending_page_syncs", pendingPageSyncIds.toSet())?.apply()
         }
     }
 
     fun removeDocument(id: String) {
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             docsMap.remove(id)
-            persistToDisk()
+            docsMap.values.toList()
         }
+        saveToDisk(snapshot)
     }
 
     override fun getAllDocuments(): List<DocumentItem> = synchronized(lock) {
@@ -206,8 +325,15 @@ class PersistentDocumentRepository(
             pendingPageSyncIds.clear()
             localRootHash = ""
             localGeneration = 0L
-            if (docFile.exists()) docFile.delete()
             prefs?.edit()?.clear()?.apply()
+        }
+        val executor = ioExecutor
+        if (executor != null) {
+            executor.execute {
+                if (docFile.exists()) docFile.delete()
+            }
+        } else {
+            if (docFile.exists()) docFile.delete()
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.unremarkable.android.render
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -30,20 +31,36 @@ object RmPageCanvasRenderer {
         rmPage: Page?,
         darkMode: Boolean,
         targetWidth: Int = 1404,
-        targetHeight: Int = 1872
+        targetHeight: Int = 1872,
+        extendLongPages: Boolean = false,
+        imageResolver: ((String) -> ByteArray?)? = null
     ): Bitmap {
         val pageW = rmPage?.width ?: targetWidth
         val pageH = rmPage?.height ?: targetHeight
-        val scale = minOf(targetWidth.toFloat() / pageW, targetHeight.toFloat() / pageH)
+        // A page scrolled down past its frame on the tablet is longer than the frame. The reader and exports
+        // get all of it (as tall as it needs, at the frame's scale); thumbnails show the frame at the top.
+        val fullH = rmPage?.contentHeight ?: pageH
+        var scale = minOf(targetWidth.toFloat() / pageW, targetHeight.toFloat() / pageH)
+        // Keep very long pages within a sane bitmap size (about six frames tall at full resolution).
+        if (extendLongPages) scale = minOf(scale, targetHeight * 6f / fullH)
         val bmpW = (pageW * scale).toInt().coerceAtLeast(1)
-        val bmpH = (pageH * scale).toInt().coerceAtLeast(1)
+        val drawH = (fullH * scale).toInt().coerceAtLeast(1)
+        val bmpH = if (extendLongPages) drawH else (pageH * scale).toInt().coerceAtLeast(1)
 
         val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(if (darkMode) Color.parseColor("#18181B") else Color.WHITE)
 
         if (rmPage != null && rmPage.hasContent) {
-            drawRmOverlay(canvas, rmPage, darkMode, bmpW, bmpH)
+            drawRmOverlay(
+                canvas = canvas,
+                rmPage = rmPage,
+                darkMode = darkMode,
+                targetWidth = bmpW,
+                targetHeight = drawH,
+                pageHeight = fullH,
+                imageResolver = imageResolver
+            )
         } else {
             // Subtle ruled lines on genuinely blank pages
             val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -64,15 +81,42 @@ object RmPageCanvasRenderer {
         rmPage: Page,
         darkMode: Boolean,
         targetWidth: Int,
-        targetHeight: Int
+        targetHeight: Int,
+        pageHeight: Int = rmPage.height,
+        imageResolver: ((String) -> ByteArray?)? = null
     ) {
         val saveCount = canvas.save()
         try {
             val sx = targetWidth.toFloat() / rmPage.width.coerceAtLeast(1)
-            val sy = targetHeight.toFloat() / rmPage.height.coerceAtLeast(1)
+            val sy = targetHeight.toFloat() / pageHeight.coerceAtLeast(1)
             canvas.scale(sx, sy)
             if (rmPage.centerOriginX) {
                 canvas.translate(rmPage.width / 2f, 0f)
+            }
+
+            // 0. Pasted images (Capture tool / Meeting Notes icons) — rendered underneath highlights & strokes
+            if (rmPage.pastedImages.isNotEmpty() && imageResolver != null) {
+                val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+                val dstRect = RectF()
+                for (img in rmPage.pastedImages) {
+                    val rawBytes = imageResolver(img.fileName) ?: continue
+                    val decoded = try {
+                        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    var toDraw = decoded
+                    try {
+                        if (darkMode) {
+                            toDraw = invertLightnessForDarkMode(decoded)
+                        }
+                        dstRect.set(img.x, img.y, img.x + img.width, img.y + img.height)
+                        canvas.drawBitmap(toDraw, null, dstRect, imgPaint)
+                    } finally {
+                        if (toDraw !== decoded && !toDraw.isRecycled) toDraw.recycle()
+                        if (!decoded.isRecycled) decoded.recycle()
+                    }
+                }
             }
 
             // 1. Highlight glyph rectangles (PDF smart highlights)
@@ -149,9 +193,10 @@ object RmPageCanvasRenderer {
             }
 
             // 3. Handwritten vector strokes
+            val reusablePath = Path()
             for (layer in rmPage.layers) {
                 for (stroke in layer.strokes) {
-                    drawStroke(canvas, stroke, darkMode)
+                    drawStroke(canvas, stroke, darkMode, reusablePath)
                 }
             }
         } finally {
@@ -159,7 +204,35 @@ object RmPageCanvasRenderer {
         }
     }
 
-    private fun drawStroke(canvas: Canvas, stroke: Stroke, darkMode: Boolean) {
+    /**
+     * Inverts an image's HSL lightness (`L -> 1 - L`) mapped into the dark-mode canvas range,
+     * preserving hues and alpha channel (matches webapp `notebook.py:_dark_image`).
+     */
+    private fun invertLightnessForDarkMode(source: Bitmap): Bitmap {
+        val w = source.width
+        val h = source.height
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val a = (px ushr 24) and 0xFF
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val maxC = maxOf(r, g, b)
+            val minC = minOf(r, g, b)
+            val shift = 255 - maxC - minC
+            val nr = ((r + shift) * 220 / 255 + 24).coerceIn(0, 255)
+            val ng = ((g + shift) * 220 / 255 + 24).coerceIn(0, 255)
+            val nb = ((b + shift) * 220 / 255 + 24).coerceIn(0, 255)
+            pixels[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun drawStroke(canvas: Canvas, stroke: Stroke, darkMode: Boolean, path: Path) {
         if (stroke.points.isEmpty() || stroke.tool == ToolType.ERASER) return
 
         val rgba = RmPalette.getColor(stroke.color.value, darkMode, stroke.explicitColor)
@@ -203,7 +276,7 @@ object RmPageCanvasRenderer {
                 val effectiveAlpha = if (darkMode && stroke.tool == ToolType.HIGHLIGHTER) 0.52f else st.opacity
                 paint.color = rgba.toArgbInt(effectiveAlpha)
                 paint.strokeWidth = st.strokeWidth
-                val path = Path()
+                path.reset()
                 path.moveTo(samplePt.x, samplePt.y)
                 for (j in (i + 1)..end) {
                     val p = stroke.points[j]

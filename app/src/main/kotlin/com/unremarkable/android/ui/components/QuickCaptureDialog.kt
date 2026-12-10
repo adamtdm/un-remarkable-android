@@ -11,11 +11,13 @@ import androidx.compose.ui.unit.dp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QuickCaptureDialog(
+    initialText: String = "",
+    initialIsTask: Boolean = true,
     onDismiss: () -> Unit,
     onCapture: (text: String, isTask: Boolean) -> Unit
 ) {
-    var text by remember { mutableStateOf("") }
-    var isTask by remember { mutableStateOf(true) }
+    var text by remember(initialText) { mutableStateOf(initialText) }
+    var isTask by remember(initialIsTask) { mutableStateOf(initialIsTask) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -33,14 +35,14 @@ fun QuickCaptureDialog(
                         onClick = { isTask = true },
                         shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
                     ) {
-                        Text("Task ([\u2713])")
+                        Text("Task")
                     }
                     SegmentedButton(
                         selected = !isTask,
                         onClick = { isTask = false },
                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
                     ) {
-                        Text("Note (\uD83D\uDCDD)")
+                        Text("Quick Note")
                     }
                 }
 
@@ -48,7 +50,7 @@ fun QuickCaptureDialog(
                     value = text,
                     onValueChange = { text = it },
                     placeholder = {
-                        Text(if (isTask) "Enter task to append to Tasks notebook..." else "Enter quick note...")
+                        Text(if (isTask) "Enter one or more tasks (one per line)..." else "Enter quick note...")
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -67,7 +69,7 @@ fun QuickCaptureDialog(
                 },
                 enabled = text.isNotBlank()
             ) {
-                Text("Add to reMarkable")
+                Text(if (isTask) "Add Task" else "Save Note")
             }
         },
         dismissButton = {
