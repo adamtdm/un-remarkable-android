@@ -794,10 +794,16 @@ class TaskRepository(
             if (candidateFps.any { it in deletedFingerprints }) continue
 
             val normalizedText = TaskExtractor.normalizeTaskText(candidate.text)
+            val textMatches = byNormalizedText[normalizedText].orEmpty()
             val existing = candidateFps.firstNotNullOfOrNull { byFingerprint[it] }
-                ?: byNormalizedText[normalizedText]?.firstOrNull { it.fromTasksNotebook || !it.completed }
+                ?: textMatches.firstOrNull { it.fromTasksNotebook }
+                ?: textMatches.firstOrNull { it.sourceDocId != null && it.sourceDocId == candidate.sourceDocId }
+                ?: textMatches.firstOrNull()
 
             if (existing != null) {
+                // Preserve local completions: Android does not write [x] back to the cloud "Tasks"
+                // notebook, so stale [ ] lines in the notebook must never reopen tasks already done.
+                val mergedCompleted = existing.completed || candidate.completed
                 val updated = existing.copy(
                     text = candidate.text,
                     sourceDocId = candidate.sourceDocId,
@@ -805,12 +811,12 @@ class TaskRepository(
                     sourcePageIndex = candidate.sourcePageIndex,
                     marker = candidate.marker,
                     fingerprint = candidate.fingerprint.ifBlank { existing.fingerprint },
-                    completed = candidate.completed,
-                    completedAt = if (candidate.completed) existing.completedAt ?: now else null,
+                    completed = mergedCompleted,
+                    completedAt = if (mergedCompleted) existing.completedAt ?: candidate.completedAt ?: now else null,
                     fromTasksNotebook = true,
                     updatedAt = if (
                         existing.text != candidate.text ||
-                        existing.completed != candidate.completed ||
+                        existing.completed != mergedCompleted ||
                         existing.sourceDocName != candidate.sourceDocName ||
                         existing.sourcePageIndex != candidate.sourcePageIndex
                     ) now else existing.updatedAt

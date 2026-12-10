@@ -147,4 +147,55 @@ class TasksNotebookSyncTest {
         assertFalse(allAfter["Ship v1.2.1"]!!.completed)
         assertFalse(allAfter[localQuick.text]!!.completed)
     }
+
+    @Test
+    fun `reconcileTasksFromNotebook preserves locally completed tasks after markAllOpenCompleted`() {
+        val taskFile = File(tempDir, "tasks.json")
+        val repo = TaskRepository(taskFile)
+        val localQuick = repo.addQuickTask("Buy milk")
+
+        val tasksDoc = DocumentItem(id = "tasks-doc", visibleName = "Tasks", parent = "", fileType = "notebook")
+        val cloudOpen = mutableListOf<TaskItem>()
+        TaskExtractor.parseTasksNotebookParagraphs(
+            tasksDoc = tasksDoc,
+            pageIndex = 0,
+            paragraphs = listOf(
+                TypedParagraph("Tasks - 2 open - page 1/1", ParagraphStyle.PLAIN),
+                TypedParagraph("", ParagraphStyle.PLAIN),
+                TypedParagraph("Captured", ParagraphStyle.PLAIN),
+                TypedParagraph("[ ] Buy milk", ParagraphStyle.PLAIN),
+                TypedParagraph("[ ] Email Alex", ParagraphStyle.PLAIN)
+            ),
+            docsByLowerName = emptyMap(),
+            out = cloudOpen,
+            now = 2000L
+        )
+
+        repo.reconcileTasksFromNotebook(cloudOpen)
+        assertEquals(2, repo.getAllTasks().count { !it.completed })
+
+        // User taps "Mark all complete" on Android
+        val marked = repo.markAllOpenCompleted()
+        assertEquals(2, marked.size)
+        assertEquals(0, repo.getAllTasks().count { !it.completed })
+
+        // User hits Sync while the cloud Tasks notebook still lists those items as [ ]
+        val (addedAfterSync, completedAfterSync) = repo.reconcileTasksFromNotebook(cloudOpen)
+        assertEquals(0, addedAfterSync)
+        assertEquals(0, completedAfterSync)
+        assertEquals(2, repo.getAllTasks().size)
+        assertEquals(0, repo.getAllTasks().count { !it.completed })
+        assertTrue(repo.getAllTasks().all { it.completed })
+
+        // Also verify a completed non-notebook task with matching text is not duplicated on sync
+        val repo2 = TaskRepository(File(tempDir, "tasks_local_done.json"))
+        val doneLocal = repo2.addQuickTask("Email Alex")
+        repo2.setTaskCompleted(doneLocal.id, true)
+        val (added2, _) = repo2.reconcileTasksFromNotebook(cloudOpen)
+        assertEquals(1, added2) // only "Buy milk" is new
+        val byText = repo2.getAllTasks().associateBy { it.text }
+        assertTrue(byText["Email Alex"]!!.completed)
+        assertFalse(byText["Buy milk"]!!.completed)
+        assertNotNull(localQuick)
+    }
 }
