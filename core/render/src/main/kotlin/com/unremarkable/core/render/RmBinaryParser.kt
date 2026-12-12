@@ -57,12 +57,13 @@ object RmBinaryParser {
         }
     }
 
-    private data class SeqItem<T>(
+    internal data class SeqItem<T>(
         val itemId: CrdtId,
         val leftId: CrdtId,
         val rightId: CrdtId,
         val deletedLength: Int,
-        val value: T
+        val value: T,
+        val textOffset: Int = -1
     )
 
     private class GroupNode(
@@ -637,39 +638,7 @@ object RmBinaryParser {
             return emptyList<TypedParagraph>() to anchorMap
         }
 
-        // Expand multi-character CRDT strings into single-character items so edits & anchors resolve accurately
-        val expanded = mutableListOf<SeqItem<Any>>()
-        for (item in rawItems) {
-            if (expanded.size >= MAX_EXPANDED_TEXT_ITEMS) break
-            when {
-                item.deletedLength > 0 -> {
-                    val safeDeletedLen = item.deletedLength.coerceIn(0, MAX_DELETED_LENGTH)
-                    var curId = item.itemId
-                    var curLeft = item.leftId
-                    for (i in 0 until safeDeletedLen) {
-                        if (expanded.size >= MAX_EXPANDED_TEXT_ITEMS) break
-                        val nextRight = if (i < safeDeletedLen - 1) CrdtId(curId.part1, curId.part2 + 1) else item.rightId
-                        expanded.add(SeqItem(curId, curLeft, nextRight, 1, ""))
-                        curLeft = curId
-                        curId = nextRight
-                    }
-                }
-                item.value is Int -> expanded.add(item)
-                item.value is String && item.value.isNotEmpty() -> {
-                    val s = item.value
-                    var curId = item.itemId
-                    var curLeft = item.leftId
-                    for (i in s.indices) {
-                        if (expanded.size >= MAX_EXPANDED_TEXT_ITEMS) break
-                        val nextRight = if (i < s.length - 1) CrdtId(curId.part1, curId.part2 + 1) else item.rightId
-                        expanded.add(SeqItem(curId, curLeft, nextRight, 0, s[i].toString()))
-                        curLeft = curId
-                        curId = nextRight
-                    }
-                }
-            }
-        }
-
+        val expanded = expandTextItems(rawItems)
         val orderedIds = toposortIds(expanded)
         val byId = expanded.associateBy { it.itemId }
 
@@ -732,6 +701,41 @@ object RmBinaryParser {
         return paragraphs to anchorMap
     }
 
+    // CRDT counters advance by Unicode scalar, including for supplementary characters.
+    internal fun expandTextItems(items: List<SeqItem<Any>>, strict: Boolean = false): List<SeqItem<Any>> {
+        val out = mutableListOf<SeqItem<Any>>()
+        for (item in items) {
+            val text = item.value as? String
+            val deleted = item.deletedLength > 0
+            val count = when {
+                deleted -> item.deletedLength.coerceAtMost(MAX_DELETED_LENGTH)
+                text != null -> text.codePointCount(0, text.length)
+                else -> 1
+            }
+            if (strict) require(item.deletedLength <= MAX_DELETED_LENGTH && count <= MAX_EXPANDED_TEXT_ITEMS - out.size)
+            var left = item.leftId
+            var offset = 0
+            var byteOffset = item.textOffset
+            repeat(count) { i ->
+                if (out.size >= MAX_EXPANDED_TEXT_ITEMS) return out
+                val id = CrdtId(item.itemId.part1, item.itemId.part2 + i)
+                val right = if (i + 1 < count) id.copy(part2 = id.part2 + 1) else item.rightId
+                val value = when {
+                    deleted -> ""
+                    text == null -> item.value
+                    else -> {
+                        val end = offset + Character.charCount(text.codePointAt(offset))
+                        text.substring(offset, end).also { offset = end }
+                    }
+                }
+                out.add(SeqItem(id, left, right, if (deleted) 1 else 0, value, byteOffset))
+                if (byteOffset >= 0 && value is String) byteOffset += value.toByteArray().size
+                left = id
+            }
+        }
+        return out
+    }
+
     private fun <T> toposortValues(items: List<SeqItem<T>>): List<T> {
         if (items.size <= 1) return items.filter { it.deletedLength == 0 }.map { it.value }
         val byId = LinkedHashMap<CrdtId, SeqItem<T>>()
@@ -741,7 +745,7 @@ object RmBinaryParser {
         }
     }
 
-    private fun <T> toposortIds(items: List<SeqItem<T>>): List<CrdtId> {
+    internal fun <T> toposortIds(items: List<SeqItem<T>>, strict: Boolean = false): List<CrdtId> {
         if (items.isEmpty()) return emptyList()
         val itemMap = LinkedHashMap<CrdtId, SeqItem<T>>(items.size)
         for (it in items) itemMap[it.itemId] = it
@@ -788,6 +792,7 @@ object RmBinaryParser {
                 if (nextDeg == 0) ready.add(dep)
             }
         }
+        if (strict) require(result.size == items.size) { "Invalid CRDT order" }
         // Fallback if malformed cycle left items unvisited
         if (result.size < itemMap.size) {
             for (id in itemMap.keys) if (id !in result) result.add(id)
