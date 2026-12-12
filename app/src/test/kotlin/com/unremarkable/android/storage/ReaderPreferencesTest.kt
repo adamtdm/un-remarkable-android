@@ -3,6 +3,7 @@ package com.unremarkable.android.storage
 import android.content.SharedPreferences
 import androidx.compose.ui.graphics.Color
 import com.unremarkable.android.render.DocumentExporter
+import com.unremarkable.android.ui.screens.isHorizontalPageSwipe
 import com.unremarkable.android.ui.screens.nextPageAfterTurn
 import com.unremarkable.android.ui.screens.readerSpreadStart
 import com.unremarkable.android.ui.theme.computeOnAccentColor
@@ -20,7 +21,8 @@ class ReaderPreferencesTest {
         val editor = Proxy.newProxyInstance(SharedPreferences.Editor::class.java.classLoader,
             arrayOf(SharedPreferences.Editor::class.java)) { proxy, method, args ->
             when (method.name) {
-                "putString", "putBoolean" -> { values[args[0] as String] = args[1]; proxy }
+                "putString", "putBoolean", "putInt", "putFloat", "putLong" -> { values[args[0] as String] = args[1]; proxy }
+                "remove" -> { values.remove(args[0] as String); proxy }
                 "commit" -> true
                 else -> null
             }
@@ -29,7 +31,7 @@ class ReaderPreferencesTest {
             arrayOf(SharedPreferences::class.java)) { _, method, args ->
             when (method.name) {
                 "edit" -> editor
-                "getString", "getBoolean" -> values[args[0] as String] ?: args[1]
+                "getString", "getBoolean", "getInt", "getFloat", "getLong" -> values[args[0] as String] ?: args[1]
                 "contains" -> values.containsKey(args[0])
                 else -> null
             }
@@ -60,6 +62,52 @@ class ReaderPreferencesTest {
         }
         assertFalse(reopened.getDocumentReaderFlag("comic", "cover_alone"))
         assertTrue(reopened.getDocumentReaderFlag("book", "cover_alone"))
+    }
+
+    @Test fun `dark mode override supports Auto Always and Never per document`() {
+        val prefs = preferences()
+        val settings = AppSettings(prefs)
+        assertEquals(DocumentDarkModeOverride.AUTO, settings.getDocumentDarkModeOverride("docA"))
+
+        settings.setDocumentDarkModeOverride("docA", DocumentDarkModeOverride.ALWAYS)
+        settings.setDocumentDarkModeOverride("docB", DocumentDarkModeOverride.NEVER)
+        val reopened = AppSettings(prefs)
+        assertEquals(DocumentDarkModeOverride.ALWAYS, reopened.getDocumentDarkModeOverride("docA"))
+        assertEquals(DocumentDarkModeOverride.NEVER, reopened.getDocumentDarkModeOverride("docB"))
+        assertEquals(DocumentDarkModeOverride.AUTO, reopened.getDocumentDarkModeOverride("docC"))
+
+        reopened.setDocumentDarkModeOverride("docA", DocumentDarkModeOverride.AUTO)
+        assertEquals(DocumentDarkModeOverride.AUTO, AppSettings(prefs).getDocumentDarkModeOverride("docA"))
+        assertNull(AppSettings(prefs).getDocumentInvertPreference("docA"))
+    }
+
+    @Test fun `epub reading position and font scale persist per book`() {
+        val prefs = preferences()
+        val settings = AppSettings(prefs)
+        settings.epubFontScale = 1.3f
+        settings.setEpubChapter("book1", 4)
+        settings.setEpubScrollFraction("book1", 0.42f)
+        settings.setEpubPositionTimestamp("book1", 1_700_000_000_000L)
+        settings.setEpubPreferOriginalLayout("book1", false)
+
+        val reopened = AppSettings(prefs)
+        assertEquals(1.3f, reopened.epubFontScale, 0.001f)
+        assertEquals(4, reopened.getEpubChapter("book1"))
+        assertEquals(0.42f, reopened.getEpubScrollFraction("book1"), 0.001f)
+        assertEquals(1_700_000_000_000L, reopened.getEpubPositionTimestamp("book1"))
+        assertFalse(reopened.getEpubPreferOriginalLayout("book1"))
+        assertEquals(0, reopened.getEpubChapter("book2"))
+        assertTrue(reopened.getEpubPreferOriginalLayout("book2"))
+    }
+
+    @Test fun `vertical scrolling on long pages is never treated as a horizontal page swipe`() {
+        val threshold = 48f
+        assertTrue(isHorizontalPageSwipe(dx = -120f, dy = 10f, thresholdPx = threshold))
+        assertTrue(isHorizontalPageSwipe(dx = 120f, dy = -20f, thresholdPx = threshold))
+        assertFalse(isHorizontalPageSwipe(dx = 20f, dy = -250f, thresholdPx = threshold))
+        assertFalse(isHorizontalPageSwipe(dx = -90f, dy = -80f, thresholdPx = threshold))
+        assertFalse(isHorizontalPageSwipe(dx = -140f, dy = 10f, thresholdPx = threshold, consumedByVerticalScroll = true))
+        assertFalse(isHorizontalPageSwipe(dx = 30f, dy = 0f, thresholdPx = threshold))
     }
 
     @Test fun `cover offset preserves forward and backward spread boundaries`() {

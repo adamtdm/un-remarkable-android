@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import com.unremarkable.core.render.OklchColor
 import com.unremarkable.core.render.Page
 import com.unremarkable.core.render.ParagraphStyle
 import com.unremarkable.core.render.RmPalette
@@ -39,7 +40,7 @@ object RmPageCanvasRenderer {
         val pageH = rmPage?.height ?: targetHeight
         // A page scrolled down past its frame on the tablet is longer than the frame. The reader and exports
         // get all of it (as tall as it needs, at the frame's scale); thumbnails show the frame at the top.
-        val fullH = rmPage?.contentHeight ?: pageH
+        val fullH = rmPage?.let { it.heightForText(measureTypedTextBottom(it)) } ?: pageH
         var scale = minOf(targetWidth.toFloat() / pageW, targetHeight.toFloat() / pageH)
         // Keep very long pages within a sane bitmap size (about six frames tall at full resolution).
         if (extendLongPages) scale = minOf(scale, targetHeight * 6f / fullH)
@@ -108,7 +109,7 @@ object RmPageCanvasRenderer {
                     var toDraw = decoded
                     try {
                         if (darkMode) {
-                            toDraw = invertLightnessForDarkMode(decoded)
+                            toDraw = invertBitmapForDarkMode(decoded)
                         }
                         dstRect.set(img.x, img.y, img.x + img.width, img.y + img.height)
                         canvas.drawBitmap(toDraw, null, dstRect, imgPaint)
@@ -204,29 +205,38 @@ object RmPageCanvasRenderer {
         }
     }
 
+    private fun measureTypedTextBottom(rmPage: Page): Float {
+        if (rmPage.typedParagraphs.isEmpty()) return 0f
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var yOffset = rmPage.textPosY + TEXT_TOP_Y
+        val maxWidth = rmPage.textWidth.coerceAtLeast(400f)
+        for (p in rmPage.typedParagraphs) {
+            yOffset += p.style.lineHeight
+            val raw = p.text.trimEnd()
+            if (raw.isBlank()) continue
+            textPaint.isFakeBoldText = p.style == ParagraphStyle.HEADING || p.style == ParagraphStyle.BOLD
+            textPaint.textSize = when (p.style) {
+                ParagraphStyle.HEADING -> 42f
+                ParagraphStyle.BOLD -> 28f
+                else -> 26f
+            }
+            val wrapped = wrapLine(raw, maxWidth, textPaint)
+            if (wrapped.size > 1) {
+                yOffset += (wrapped.size - 1) * textPaint.textSize * 1.35f
+            }
+        }
+        return yOffset
+    }
+
     /**
-     * Inverts an image's HSL lightness (`L -> 1 - L`) mapped into the dark-mode canvas range,
-     * preserving hues and alpha channel (matches webapp `notebook.py:_dark_image`).
+     * Inverts a bitmap's perceptual OKLCH lightness (`L -> 1 - L`) while preserving hue, chroma, and alpha.
      */
-    private fun invertLightnessForDarkMode(source: Bitmap): Bitmap {
+    fun invertBitmapForDarkMode(source: Bitmap): Bitmap {
         val w = source.width
         val h = source.height
         val pixels = IntArray(w * h)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
-        for (i in pixels.indices) {
-            val px = pixels[i]
-            val a = (px ushr 24) and 0xFF
-            val r = (px ushr 16) and 0xFF
-            val g = (px ushr 8) and 0xFF
-            val b = px and 0xFF
-            val maxC = maxOf(r, g, b)
-            val minC = minOf(r, g, b)
-            val shift = 255 - maxC - minC
-            val nr = ((r + shift) * 220 / 255 + 24).coerceIn(0, 255)
-            val ng = ((g + shift) * 220 / 255 + 24).coerceIn(0, 255)
-            val nb = ((b + shift) * 220 / 255 + 24).coerceIn(0, 255)
-            pixels[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
-        }
+        OklchColor.invertPixelsInPlace(pixels)
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
             setPixels(pixels, 0, w, 0, 0, w, h)
         }

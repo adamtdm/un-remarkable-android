@@ -45,6 +45,7 @@ import com.unremarkable.android.companion.TaskOpResult
 import com.unremarkable.android.companion.TasksNotebookFallback
 import com.unremarkable.android.render.AndroidDocumentOptimizer
 import com.unremarkable.android.render.CoverThumbnailCache
+import com.unremarkable.android.render.DocumentExporter
 import com.unremarkable.android.storage.AndroidTokenStorage
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
@@ -848,17 +849,49 @@ class MainActivity : ComponentActivity() {
                             )
                         } else {
                             val optimizeDocAction: (DocumentItem) -> Unit = { doc ->
-                                val pdfEntry = doc.subfiles.entries.firstOrNull {
-                                    it.key.endsWith(".pdf", ignoreCase = true)
+                                val payloadEntry = doc.subfiles.entries.firstOrNull {
+                                    it.key.endsWith(".pdf", ignoreCase = true) ||
+                                        it.key.endsWith(".epub", ignoreCase = true)
                                 }
-                                val cachedPdf = pdfEntry?.value
+                                val cachedPayload = payloadEntry?.value
                                     ?.takeIf { blobStore.hasBlob(it) }
                                     ?.let { blobStore.getBlobFile(it) }
+                                val ext = payloadEntry?.key?.substringAfterLast('.', "pdf")?.lowercase() ?: "pdf"
                                 pendingShareUris = emptyList()
                                 converterUri = null
-                                converterSourceFile = cachedPdf
-                                converterFileName = if (cachedPdf != null) "${doc.visibleName}.pdf" else ""
+                                converterSourceFile = cachedPayload
+                                converterFileName = if (cachedPayload != null) "${doc.visibleName}.$ext" else ""
                                 showConverterSheet = true
+                            }
+                            val exportFolderAction: (DocumentItem) -> Unit = { folder ->
+                                lifecycleScope.launch {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Exporting \"${folder.visibleName}\" as ZIP...",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    try {
+                                        val zipFile = DocumentExporter.exportFolderAsZip(
+                                            context = this@MainActivity,
+                                            folder = folder,
+                                            allDocuments = documents,
+                                            blobStore = blobStore,
+                                            annotationStore = annotationStore
+                                        )
+                                        DocumentExporter.shareExportedFile(
+                                            context = this@MainActivity,
+                                            file = zipFile,
+                                            mimeType = "application/zip",
+                                            title = "${folder.visibleName} (Export)"
+                                        )
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Folder export failed: ${e.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
                             }
                             val openQuickCaptureAction: () -> Unit = {
                                 quickCaptureInitialText = ""
@@ -1216,6 +1249,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenWebClipper = openWebClipperAction,
                                 onOpenConverter = openConverterAction,
                                 onOptimizeDocument = optimizeDocAction,
+                                onExportFolder = exportFolderAction,
                                 availableUpdateVersion = availableUpdate?.versionName,
                                 onCheckForUpdate = checkUpdateAction,
                                 onOpenSettings = { showSettings = true },
@@ -1858,6 +1892,7 @@ class MainActivity : ComponentActivity() {
                                 documentPickerLauncher.launch(
                                     arrayOf(
                                         "application/pdf",
+                                        "application/epub+zip",
                                         "application/vnd.comicbook+zip",
                                         "application/x-cbz",
                                         "application/zip",

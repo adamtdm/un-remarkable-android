@@ -77,11 +77,6 @@ object RmPalette {
 
     fun invertExplicitColor(rgba: Rgba, darkMode: Boolean = false): Rgba {
         if (!darkMode) return rgba
-        val luminance = 0.2126f * rgba.r + 0.7152f * rgba.g + 0.0722f * rgba.b
-        return when {
-            luminance < 50f -> rgba.copy(r = 244, g = 244, b = 245)
-            luminance > 200f -> rgba.copy(r = 39, g = 39, b = 42)
-            else -> rgba
-        }
+        return OklchColor.invertRgba(rgba)
     }
 }

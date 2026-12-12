@@ -94,19 +94,23 @@ data class Page(
      * and typed text plus a margin.
      * [height] stays the frame so PDF annotation overlays keep their scale.
      */
-    val contentHeight: Int by lazy {
+    val contentHeight: Int by lazy { heightForText(0f) }
+
+    /** The renderer can supply its measured last baseline to include wrapped lines. */
+    fun heightForText(lastBaseline: Float): Int {
         var bottom = 0f
         for (l in layers) for (s in l.strokes) if (s.tool != ToolType.ERASER) for (p in s.points) if (p.y > bottom) bottom = p.y
         for (h in highlights) bottom = maxOf(bottom, h.y + h.h)
         for (img in pastedImages) bottom = maxOf(bottom, img.y + img.height)
         if (typedParagraphs.any { it.text.isNotBlank() }) {
-            bottom = maxOf(bottom, textPosY + TEXT_TOP_Y + typedParagraphs.sumOf { it.style.lineHeight.toDouble() }.toFloat())
+            val unwrapped = textPosY + TEXT_TOP_Y + typedParagraphs.sumOf { it.style.lineHeight.toDouble() }.toFloat()
+            bottom = maxOf(bottom, unwrapped, lastBaseline)
         }
         val needed = bottom + 120f
-        if (needed <= height) height
+        return if (needed <= height) height
         else {
             val step = height / 3f
-            height + (kotlin.math.ceil((needed - height) / step) * step).toInt()
+            (height + kotlin.math.ceil((needed - height) / step) * step).toInt()
         }
     }
 
