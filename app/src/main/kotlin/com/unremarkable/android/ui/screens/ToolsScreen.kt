@@ -38,6 +38,11 @@ fun ToolsScreen(
     onCheckForUpdate: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onPairAccount: () -> Unit,
+    companionShowHighlights: Boolean = false,
+    companionShowAsk: Boolean = false,
+    companionStatusSummary: String? = null,
+    onOpenHighlights: () -> Unit = {},
+    onOpenAsk: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Scaffold(
@@ -140,6 +145,49 @@ fun ToolsScreen(
                     } else {
                         Button(onClick = onPairAccount) {
                             Text("Pair")
+                        }
+                    }
+                }
+            }
+
+            // Companion Features (only shown when companion provides matching capabilities)
+            if (companionShowHighlights || companionShowAsk) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = companionStatusSummary ?: "Companion",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column {
+                            if (companionShowHighlights) {
+                                ToolRowItem(
+                                    icon = Icons.Default.FormatQuote,
+                                    title = "Highlights",
+                                    subtitle = "Browse highlights across your entire library",
+                                    onClick = onOpenHighlights
+                                )
+                            }
+                            if (companionShowHighlights && companionShowAsk) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                                    modifier = Modifier.padding(start = 64.dp)
+                                )
+                            }
+                            if (companionShowAsk) {
+                                ToolRowItem(
+                                    icon = Icons.Default.AutoAwesome,
+                                    title = "Ask Library",
+                                    subtitle = "Ask questions and jump straight to cited pages",
+                                    onClick = onOpenAsk
+                                )
+                            }
                         }
                     }
                 }

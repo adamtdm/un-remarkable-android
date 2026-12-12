@@ -58,9 +58,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.unremarkable.android.R
 import com.unremarkable.android.render.rememberCoverThumbnail
+import com.unremarkable.android.ui.components.CompanionSearchResultsList
 import com.unremarkable.android.ui.theme.StatusSuccess
 import com.unremarkable.android.ui.theme.StatusWarning
 import com.unremarkable.core.cloud.BlobStore
+import com.unremarkable.core.cloud.CompanionSearchResult
 import com.unremarkable.core.model.DocumentItem
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -132,6 +134,12 @@ fun LibraryScreen(
     onCreateFolder: (name: String, parentId: String) -> Unit = { _, _ -> },
     onMoveDocuments: (docIds: List<String>, destFolderId: String) -> Unit = { _, _ -> },
     onDeleteDocuments: ((List<DocumentItem>) -> Unit)? = null,
+    companionSearchEnabled: Boolean = false,
+    companionSearchResults: List<CompanionSearchResult> = emptyList(),
+    isSearchingCompanion: Boolean = false,
+    companionSearchError: String? = null,
+    companionUnreachableBanner: String? = null,
+    onOpenDocumentAtPage: (DocumentItem, Int) -> Unit = { doc, _ -> onOpenDocument(doc) },
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -822,8 +830,29 @@ fun LibraryScreen(
                     }
 
                     val showConnectBanner = !isAuthenticated && !pinnedOnlyMode && targetFolderId.isEmpty() && searchQuery.isBlank()
+                    val showCompanionSearch = companionSearchEnabled && !pinnedOnlyMode && searchQuery.isNotBlank()
 
-                    if (filteredDocs.isEmpty() && !showConnectBanner) {
+                    if (showCompanionSearch) {
+                        CompanionSearchResultsList(
+                            query = searchQuery,
+                            results = companionSearchResults,
+                            isSearching = isSearchingCompanion,
+                            errorMessage = companionSearchError,
+                            unreachableBanner = companionUnreachableBanner,
+                            docsById = docsById,
+                            onOpenResult = { result, doc ->
+                                if (doc != null) {
+                                    onOpenDocumentAtPage(doc, result.pageIdx.coerceAtLeast(0))
+                                } else {
+                                    coroutineScope.launch {
+                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                        snackbarHostState.showSnackbar("Sync your cloud library to open \"${result.title.ifBlank { "this document" }}\"")
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (filteredDocs.isEmpty() && !showConnectBanner) {
                         LibraryEmptyState(
                             pinnedOnlyMode = pinnedOnlyMode,
                             searchQuery = searchQuery,

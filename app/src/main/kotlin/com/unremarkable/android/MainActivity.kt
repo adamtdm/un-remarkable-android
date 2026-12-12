@@ -35,6 +35,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import com.unremarkable.android.companion.CompanionCache
+import com.unremarkable.android.companion.CompanionConnectionState
+import com.unremarkable.android.companion.CompanionManager
+import com.unremarkable.android.companion.TaskOpResult
 import com.unremarkable.android.render.AndroidDocumentOptimizer
 import com.unremarkable.android.render.CoverThumbnailCache
 import com.unremarkable.android.storage.AndroidTokenStorage
@@ -46,6 +50,7 @@ import com.unremarkable.android.storage.TaskItem
 import com.unremarkable.android.storage.TaskRepository
 import com.unremarkable.android.storage.TestDataSeeder
 import com.unremarkable.android.storage.ThemeMode
+import com.unremarkable.android.sync.BackgroundSyncScheduler
 import com.unremarkable.android.ui.components.AdaptiveScaffold
 import com.unremarkable.android.ui.components.ConverterSheet
 import com.unremarkable.android.ui.components.FOLDABLE_BREAKPOINT_DP
@@ -64,6 +69,8 @@ import com.unremarkable.android.update.UpdateCheckResult
 import com.unremarkable.android.web.WebPageParser
 import com.unremarkable.android.web.WebPagePdfConverter
 import com.unremarkable.core.cloud.AuthManager
+import com.unremarkable.core.cloud.CompanionException
+import com.unremarkable.core.cloud.CompanionSearchResult
 import com.unremarkable.core.cloud.FileBlobStore
 import com.unremarkable.core.cloud.RMCloudClient
 import com.unremarkable.core.cloud.SyncEngine
@@ -91,6 +98,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var annotationStore: AnnotationStore
     private lateinit var cloudClient: RMCloudClient
     private lateinit var syncEngine: SyncEngine
+    lateinit var companionManager: CompanionManager
+        private set
     private var onImmediateSyncAction: (() -> Unit)? = null
 
     private var pendingShareIntent by mutableStateOf<Intent?>(null)
@@ -107,6 +116,12 @@ class MainActivity : ComponentActivity() {
         annotationStore = AnnotationStore(File(filesDir, "annotations"))
         cloudClient = RMCloudClient(auth = authManager)
         syncEngine = SyncEngine(client = cloudClient, blobStore = blobStore, repository = repository)
+        companionManager = CompanionManager.shared(
+            context = applicationContext,
+            tokenStorage = tokenStorage,
+            taskRepository = taskRepository
+        )
+        BackgroundSyncScheduler.configure(applicationContext, appSettings.backgroundSyncEnabled)
 
         if (savedInstanceState == null) {
             pendingShareIntent = intent
@@ -119,6 +134,11 @@ class MainActivity : ComponentActivity() {
             var customAccentHexState by remember { mutableStateOf(appSettings.customAccentHex) }
             var defaultReadingModeState by remember { mutableStateOf(appSettings.defaultReadingMode) }
             var tasksNotebookSyncEnabledState by remember { mutableStateOf(appSettings.tasksNotebookSyncEnabled) }
+            var backgroundSyncEnabledState by remember { mutableStateOf(appSettings.backgroundSyncEnabled) }
+            val companionState by companionManager.state.collectAsState()
+            val activeTaskBackend = remember(companionState.connectionState) {
+                companionManager.currentTaskBackend()
+            }
             val isDarkTheme = when (themeModeState) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.DARK -> true
@@ -226,8 +246,96 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 var documents by remember { mutableStateOf(repository.getAllDocuments()) }
-                var tasks by remember { mutableStateOf(taskRepository.getAllTasks()) }
+                var localTasks by remember { mutableStateOf(taskRepository.getAllTasks()) }
+                val tasks = if (activeTaskBackend.isCompanionMode) companionState.tasks else localTasks
                 var isScanningTasks by remember { mutableStateOf(false) }
+                var activeSearchQuery by remember { mutableStateOf("") }
+                var companionSearchResults by remember { mutableStateOf<List<CompanionSearchResult>>(emptyList()) }
+                var isSearchingCompanion by remember { mutableStateOf(false) }
+                var companionSearchError by remember { mutableStateOf<String?>(null) }
+                var companionSearchJob by remember { mutableStateOf<Job?>(null) }
+
+                val cachedOfflineSearch = remember(activeSearchQuery, companionState.connectionState) {
+                    if (!companionState.isConnected && companionState.isConfigured && activeSearchQuery.isNotBlank()) {
+                        companionManager.cachedSearch(activeSearchQuery)
+                    } else {
+                        null
+                    }
+                }
+                val useCompanionSearch = companionState.canUseCompanionSearch || cachedOfflineSearch != null
+
+                fun refreshCompanionAndTasks(showFeedback: Boolean = false) {
+                    if (!companionManager.state.value.isConfigured) return
+                    lifecycleScope.launch {
+                        isScanningTasks = true
+                        try {
+                            val conn = companionManager.refresh()
+                            if (showFeedback) {
+                                val msg = when (conn) {
+                                    is CompanionConnectionState.Connected -> "Companion synced"
+                                    is CompanionConnectionState.Unreachable ->
+                                        companionManager.state.value.unreachableBanner ?: conn.reason
+                                    is CompanionConnectionState.NotConfigured -> ""
+                                }
+                                if (msg.isNotEmpty()) {
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        } finally {
+                            isScanningTasks = false
+                        }
+                    }
+                }
+
+                fun triggerCompanionSearch(query: String) {
+                    activeSearchQuery = query
+                    companionSearchJob?.cancel()
+                    val clean = query.trim()
+                    if (clean.isEmpty()) {
+                        companionSearchResults = emptyList()
+                        companionSearchError = null
+                        isSearchingCompanion = false
+                        return
+                    }
+                    val current = companionManager.state.value
+                    if (!current.canUseCompanionSearch) {
+                        val cached = if (current.isConfigured) companionManager.cachedSearch(clean) else null
+                        companionSearchResults = cached.orEmpty()
+                        companionSearchError = null
+                        isSearchingCompanion = false
+                        return
+                    }
+                    companionSearchJob = lifecycleScope.launch {
+                        isSearchingCompanion = true
+                        companionSearchError = null
+                        delay(250)
+                        val result = companionManager.search(clean)
+                        isSearchingCompanion = false
+                        result.onSuccess { list ->
+                            companionSearchResults = list
+                            companionSearchError = null
+                        }.onFailure { err ->
+                            val cached = companionManager.cachedSearch(clean)
+                            if (cached != null) {
+                                companionSearchResults = cached
+                                companionSearchError = null
+                            } else {
+                                companionSearchResults = emptyList()
+                                companionSearchError = err.message ?: "Search failed"
+                            }
+                        }
+                    }
+                }
+
+                // Retry companion every 5 minutes while the app is open
+                LaunchedEffect(companionState.url) {
+                    if (companionState.url.isNotBlank()) {
+                        while (true) {
+                            delay(5L * 60L * 1000L)
+                            companionManager.refresh()
+                        }
+                    }
+                }
                 var isPopulatingTestData by remember { mutableStateOf(false) }
                 var selectedDocument by remember { mutableStateOf<DocumentItem?>(null) }
                 var selectedDocumentInitialPage by remember { mutableStateOf<Int?>(null) }
@@ -346,7 +454,7 @@ class MainActivity : ComponentActivity() {
                             if (downloadedAnyBlobs) {
                                 cacheVersion++
                             }
-                            tasks = taskRepository.getAllTasks()
+                            localTasks = taskRepository.getAllTasks()
                         } finally {
                             isScanningTasks = false
                         }
@@ -357,11 +465,19 @@ class MainActivity : ComponentActivity() {
                 }
 
                 fun scanNotebooksForTasks(showFeedback: Boolean = false) {
-                    syncTasksFromTasksNotebook(showFeedback = showFeedback, syncCloudFirst = showFeedback)
+                    if (companionManager.currentTaskBackend().isCompanionMode) {
+                        refreshCompanionAndTasks(showFeedback = showFeedback)
+                    } else {
+                        syncTasksFromTasksNotebook(showFeedback = showFeedback, syncCloudFirst = showFeedback)
+                    }
                 }
 
                 fun syncConsolidatedTasksNotebook() {
-                    syncTasksFromTasksNotebook(showFeedback = true, syncCloudFirst = true)
+                    if (companionManager.currentTaskBackend().isCompanionMode) {
+                        refreshCompanionAndTasks(showFeedback = true)
+                    } else {
+                        syncTasksFromTasksNotebook(showFeedback = true, syncCloudFirst = true)
+                    }
                 }
 
                 var showSettings by remember { mutableStateOf(false) }
@@ -426,10 +542,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                fun runSync(silentIfUnauthenticated: Boolean = false) {
+                fun runSync(
+                    silentIfUnauthenticated: Boolean = false,
+                    refreshCompanion: Boolean = true
+                ) {
+                    if (refreshCompanion && companionManager.state.value.isConfigured) {
+                        refreshCompanionAndTasks(showFeedback = false)
+                    }
                     if (isSyncing) return
                     if (!authManager.isAuthenticated) {
-                        if (!silentIfUnauthenticated) {
+                        if (!silentIfUnauthenticated && !companionManager.state.value.isConfigured) {
                             Toast.makeText(
                                 this@MainActivity,
                                 "Connect your reMarkable account in Settings to sync",
@@ -521,10 +643,14 @@ class MainActivity : ComponentActivity() {
                     if (backfilled) {
                         documents = repository.getAllDocuments()
                     }
-                    scanNotebooksForTasks(showFeedback = false)
+                    if (companionManager.state.value.isConfigured) {
+                        companionManager.refresh()
+                    } else {
+                        scanNotebooksForTasks(showFeedback = false)
+                    }
                     checkForAppUpdate(silent = true, openDialogIfAvailable = false)
                     if (authManager.isAuthenticated && appSettings.autoSyncOnStart) {
-                        runSync(silentIfUnauthenticated = true)
+                        runSync(silentIfUnauthenticated = true, refreshCompanion = false)
                     }
                 }
 
@@ -719,9 +845,51 @@ class MainActivity : ComponentActivity() {
                                     checkForAppUpdate(silent = false, openDialogIfAvailable = true)
                                 }
                             }
+                            fun runTaskMutation(action: suspend com.unremarkable.android.companion.TaskBackend.() -> TaskOpResult<*>) {
+                                lifecycleScope.launch {
+                                    when (val res = companionManager.taskAction(action)) {
+                                        is TaskOpResult.Success -> {
+                                            if (!companionManager.currentTaskBackend().isCompanionMode) {
+                                                localTasks = taskRepository.getAllTasks()
+                                            }
+                                        }
+                                        is TaskOpResult.ReadOnly ->
+                                            Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_SHORT).show()
+                                        is TaskOpResult.Error ->
+                                            Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            val addTaskAction: (String) -> Unit = { text ->
+                                runTaskMutation { addTask(text) }
+                            }
+                            val toggleTaskAction: (TaskItem, Boolean) -> Unit = { item, completed ->
+                                runTaskMutation { setTaskCompleted(item, completed) }
+                            }
+                            val deleteTaskAction: (TaskItem) -> Unit = { item ->
+                                runTaskMutation { deleteTask(item) }
+                            }
+                            val restoreTaskAction: (TaskItem) -> Unit = { item ->
+                                runTaskMutation { restoreTask(item) }
+                            }
+                            val markAllTasksCompleteAction: () -> List<TaskItem> = {
+                                val backend = companionManager.currentTaskBackend()
+                                if (backend.isReadOnly) {
+                                    backend.unreachableBanner?.let {
+                                        Toast.makeText(this@MainActivity, it, Toast.LENGTH_SHORT).show()
+                                    }
+                                    emptyList()
+                                } else {
+                                    val openSnapshot = tasks.filter { !it.completed }
+                                    runTaskMutation { markAllOpenCompleted() }
+                                    openSnapshot
+                                }
+                            }
+                            val restoreTasksAction: (List<TaskItem>) -> Unit = { restored ->
+                                runTaskMutation { restoreTasks(restored) }
+                            }
                             val editTaskAction: (String, String) -> Unit = { id, text ->
-                                taskRepository.editTask(id, text)
-                                tasks = taskRepository.getAllTasks()
+                                runTaskMutation { editTask(id, text) }
                             }
                             val toggleTasksNotebookSyncAction: (Boolean) -> Unit = { enabled ->
                                 appSettings.tasksNotebookSyncEnabled = enabled
@@ -933,31 +1101,12 @@ class MainActivity : ComponentActivity() {
                                         onOptimizeDocument = optimizeDocAction,
                                         onOpenSettings = { showSettings = true },
                                         onCheckForUpdate = checkUpdateAction,
-                                        onAddTask = { text ->
-                                            taskRepository.addQuickTask(text)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
-                                        onToggleTask = { item, completed ->
-                                            taskRepository.setTaskCompleted(item.id, completed)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
-                                        onDeleteTask = { item ->
-                                            taskRepository.deleteTask(item.id)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
-                                        onRestoreTask = { item ->
-                                            taskRepository.restoreTask(item)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
-                                        onMarkAllTasksComplete = {
-                                            val changed = taskRepository.markAllOpenCompleted()
-                                            tasks = taskRepository.getAllTasks()
-                                            changed
-                                        },
-                                        onRestoreTasks = { restored ->
-                                            taskRepository.restoreTasks(restored)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
+                                        onAddTask = addTaskAction,
+                                        onToggleTask = toggleTaskAction,
+                                        onDeleteTask = deleteTaskAction,
+                                        onRestoreTask = restoreTaskAction,
+                                        onMarkAllTasksComplete = markAllTasksCompleteAction,
+                                        onRestoreTasks = restoreTasksAction,
                                         onScanNotebooksForTasks = {
                                             scanNotebooksForTasks(showFeedback = true)
                                         },
@@ -1017,31 +1166,12 @@ class MainActivity : ComponentActivity() {
                                     selectedDocumentInitialPage = pageIdx
                                     selectedDocument = doc
                                 },
-                                onAddTask = { text ->
-                                    taskRepository.addQuickTask(text)
-                                    tasks = taskRepository.getAllTasks()
-                                },
-                                onToggleTask = { item, completed ->
-                                    taskRepository.setTaskCompleted(item.id, completed)
-                                    tasks = taskRepository.getAllTasks()
-                                },
-                                onDeleteTask = { item ->
-                                    taskRepository.deleteTask(item.id)
-                                    tasks = taskRepository.getAllTasks()
-                                },
-                                onRestoreTask = { item ->
-                                    taskRepository.restoreTask(item)
-                                    tasks = taskRepository.getAllTasks()
-                                },
-                                onMarkAllTasksComplete = {
-                                    val changed = taskRepository.markAllOpenCompleted()
-                                    tasks = taskRepository.getAllTasks()
-                                    changed
-                                },
-                                onRestoreTasks = { restored ->
-                                    taskRepository.restoreTasks(restored)
-                                    tasks = taskRepository.getAllTasks()
-                                },
+                                onAddTask = addTaskAction,
+                                onToggleTask = toggleTaskAction,
+                                onDeleteTask = deleteTaskAction,
+                                onRestoreTask = restoreTaskAction,
+                                onMarkAllTasksComplete = markAllTasksCompleteAction,
+                                onRestoreTasks = restoreTasksAction,
                                 onScanNotebooksForTasks = {
                                     scanNotebooksForTasks(showFeedback = true)
                                 },
@@ -1066,7 +1196,33 @@ class MainActivity : ComponentActivity() {
                                 onMoveDocuments = moveDocsAction,
                                 onEditTask = editTaskAction,
                                 tasksNotebookSyncEnabled = tasksNotebookSyncEnabledState,
-                                onToggleTasksNotebookSync = toggleTasksNotebookSyncAction
+                                onToggleTasksNotebookSync = toggleTasksNotebookSyncAction,
+                                isTasksCompanionMode = activeTaskBackend.isCompanionMode,
+                                isTasksReadOnly = activeTaskBackend.isReadOnly,
+                                tasksCompanionBanner = activeTaskBackend.unreachableBanner,
+                                companionSearchEnabled = useCompanionSearch,
+                                companionSearchResults = cachedOfflineSearch ?: companionSearchResults,
+                                isSearchingCompanion = isSearchingCompanion,
+                                companionSearchError = companionSearchError,
+                                companionUnreachableBanner = companionState.unreachableBanner,
+                                onCompanionSearchQueryChanged = ::triggerCompanionSearch,
+                                companionShowHighlights = companionState.canShowHighlights,
+                                companionHighlights = companionState.highlights,
+                                isRefreshingHighlights = companionState.isRefreshing,
+                                onRefreshHighlights = {
+                                    lifecycleScope.launch {
+                                        companionManager.refresh()
+                                    }
+                                },
+                                companionShowAsk = companionState.canUseAsk,
+                                onAskCompanion = { q -> companionManager.ask(q) },
+                                companionStatusSummary = when (val cs = companionState.connectionState) {
+                                    is CompanionConnectionState.Connected ->
+                                        "Companion (${cs.status.app})"
+                                    is CompanionConnectionState.Unreachable ->
+                                        companionState.unreachableBanner ?: "Companion (offline)"
+                                    is CompanionConnectionState.NotConfigured -> null
+                                }
                             )
                             }
 
@@ -1107,6 +1263,47 @@ class MainActivity : ComponentActivity() {
                                     },
                                     tasksNotebookSyncEnabled = tasksNotebookSyncEnabledState,
                                     onTasksNotebookSyncChange = toggleTasksNotebookSyncAction,
+                                    backgroundSyncEnabled = backgroundSyncEnabledState,
+                                    onBackgroundSyncChange = { enabled ->
+                                        backgroundSyncEnabledState = enabled
+                                        appSettings.backgroundSyncEnabled = enabled
+                                        BackgroundSyncScheduler.configure(applicationContext, enabled)
+                                    },
+                                    companionState = companionState,
+                                    initialCompanionToken = companionManager.currentToken(),
+                                    onSaveCompanionConfig = { url, token ->
+                                        lifecycleScope.launch {
+                                            try {
+                                                companionManager.saveConfig(url, token)
+                                                companionSearchResults = emptyList()
+                                                companionSearchError = null
+                                                if (url.trim().isNotEmpty()) {
+                                                    refreshCompanionAndTasks(showFeedback = true)
+                                                } else {
+                                                    localTasks = taskRepository.getAllTasks()
+                                                    Toast.makeText(this@MainActivity, "Companion disconnected", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } catch (e: CompanionException) {
+                                                Toast.makeText(this@MainActivity, e.userMessage, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onClearCompanionConfig = {
+                                        lifecycleScope.launch {
+                                            try {
+                                                companionManager.saveConfig("", "")
+                                                companionSearchResults = emptyList()
+                                                companionSearchError = null
+                                                localTasks = taskRepository.getAllTasks()
+                                                Toast.makeText(this@MainActivity, "Companion disconnected", Toast.LENGTH_SHORT).show()
+                                            } catch (e: CompanionException) {
+                                                Toast.makeText(this@MainActivity, e.userMessage, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onTestCompanionConnection = { url, token ->
+                                        companionManager.testConnection(url, token)
+                                    },
                                     installedVersionName = installedVersionName,
                                     availableUpdate = availableUpdate,
                                     isCheckingUpdate = isCheckingUpdate,
@@ -1133,7 +1330,7 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 }
                                                 documents = repository.getAllDocuments()
-                                                tasks = taskRepository.getAllTasks()
+                                                localTasks = taskRepository.getAllTasks()
                                                 cacheVersion++
                                                 currentFolderId = ""
                                                 showOnboarding = false
@@ -1158,7 +1355,7 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 }
                                                 documents = repository.getAllDocuments()
-                                                tasks = taskRepository.getAllTasks()
+                                                localTasks = taskRepository.getAllTasks()
                                                 cacheVersion++
                                                 if (selectedDocument?.isDemoSeed == true) {
                                                     selectedDocument = null
@@ -1202,7 +1399,7 @@ class MainActivity : ComponentActivity() {
                                             cacheVersion++
                                         }
                                         documents = emptyList()
-                                        tasks = emptyList()
+                                        localTasks = emptyList()
                                         selectedDocument = null
                                         selectedDocumentInitialPage = null
                                         syncGeneration = 0L
@@ -1306,17 +1503,40 @@ class MainActivity : ComponentActivity() {
                             },
                             onCapture = { text, isTask ->
                                 if (isTask) {
-                                    // Add directly to the central Tasks list instead of cluttering the library with single-task PDFs
+                                    // Route through TaskBackend (companion when connected & engine on, local otherwise)
                                     val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                                    for (line in lines) {
-                                        taskRepository.addQuickTask(line)
+                                    lifecycleScope.launch {
+                                        val backend = companionManager.currentTaskBackend()
+                                        if (backend.isReadOnly) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                backend.unreachableBanner ?: "Companion unreachable (read-only)",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            return@launch
+                                        }
+                                        var added = 0
+                                        var lastError: String? = null
+                                        for (line in lines) {
+                                            when (val res = companionManager.taskAction { addTask(line) }) {
+                                                is TaskOpResult.Success -> added++
+                                                is TaskOpResult.ReadOnly -> lastError = res.message
+                                                is TaskOpResult.Error -> lastError = res.message
+                                            }
+                                        }
+                                        if (!companionManager.currentTaskBackend().isCompanionMode) {
+                                            localTasks = taskRepository.getAllTasks()
+                                        }
+                                        val toastText = when {
+                                            added > 1 -> "Added $added tasks to Tasks"
+                                            added == 1 -> "Added to Tasks"
+                                            lastError != null -> lastError!!
+                                            else -> ""
+                                        }
+                                        if (toastText.isNotEmpty()) {
+                                            Toast.makeText(this@MainActivity, toastText, Toast.LENGTH_SHORT).show()
+                                        }
                                     }
-                                    tasks = taskRepository.getAllTasks()
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        if (lines.size > 1) "Added ${lines.size} tasks to Tasks" else "Added to Tasks",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
                                 } else {
                                     lifecycleScope.launch {
                                         val now = System.currentTimeMillis()

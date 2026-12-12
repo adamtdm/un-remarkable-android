@@ -76,6 +76,9 @@ fun TasksScreen(
     onEditTask: (String, String) -> Unit = { _, _ -> },
     tasksNotebookSyncEnabled: Boolean = true,
     onToggleTasksNotebookSync: (Boolean) -> Unit = {},
+    isCompanionMode: Boolean = false,
+    isReadOnly: Boolean = false,
+    companionBanner: String? = null,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -132,6 +135,7 @@ fun TasksScreen(
     }
 
     fun submitQuickTask() {
+        if (isReadOnly) return
         val cleaned = quickInput.trim()
         if (cleaned.isEmpty()) return
         onAddTask(cleaned)
@@ -187,7 +191,7 @@ fun TasksScreen(
                 },
                 actions = {
                     FilledTonalButton(
-                        onClick = if (tasksNotebookSyncEnabled) onSyncTasksNotebook else onScanNotebooks,
+                        onClick = if (isCompanionMode || tasksNotebookSyncEnabled) onSyncTasksNotebook else onScanNotebooks,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier.heightIn(min = 40.dp)
                     ) {
@@ -198,7 +202,7 @@ fun TasksScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (tasksNotebookSyncEnabled) "Sync" else "Scan",
+                            text = if (isCompanionMode) "Refresh" else if (tasksNotebookSyncEnabled) "Sync" else "Scan",
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -211,57 +215,68 @@ fun TasksScreen(
                             expanded = showOverflowMenu,
                             onDismissRequest = { showOverflowMenu = false }
                         ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "Keep Tasks synced from 'Tasks' notebook",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                },
-                                trailingIcon = {
-                                    Switch(
-                                        checked = tasksNotebookSyncEnabled,
-                                        onCheckedChange = null
-                                    )
-                                },
-                                onClick = {
-                                    val next = !tasksNotebookSyncEnabled
-                                    showOverflowMenu = false
-                                    onToggleTasksNotebookSync(next)
-                                    coroutineScope.launch {
-                                        snackbarHostState.currentSnackbarData?.dismiss()
-                                        snackbarHostState.showSnackbar(
-                                            message = if (next) {
-                                                "Syncing tasks from 'Tasks' notebook"
-                                            } else {
-                                                "'Tasks' notebook sync paused"
-                                            },
-                                            duration = SnackbarDuration.Short
+                            if (!isCompanionMode) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Keep Tasks synced from 'Tasks' notebook",
+                                            style = MaterialTheme.typography.bodyMedium
                                         )
+                                    },
+                                    trailingIcon = {
+                                        Switch(
+                                            checked = tasksNotebookSyncEnabled,
+                                            onCheckedChange = null
+                                        )
+                                    },
+                                    onClick = {
+                                        val next = !tasksNotebookSyncEnabled
+                                        showOverflowMenu = false
+                                        onToggleTasksNotebookSync(next)
+                                        coroutineScope.launch {
+                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                            snackbarHostState.showSnackbar(
+                                                message = if (next) {
+                                                    "Syncing tasks from 'Tasks' notebook"
+                                                } else {
+                                                    "'Tasks' notebook sync paused"
+                                                },
+                                                duration = SnackbarDuration.Short
+                                            )
+                                        }
                                     }
-                                }
-                            )
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text("Sync from 'Tasks' notebook") },
-                                enabled = tasksNotebookSyncEnabled,
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onSyncTasksNotebook()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Scan notebooks for tasks") },
-                                leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onScanNotebooks()
-                                }
-                            )
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Sync from 'Tasks' notebook") },
+                                    enabled = tasksNotebookSyncEnabled,
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onSyncTasksNotebook()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Scan notebooks for tasks") },
+                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onScanNotebooks()
+                                    }
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text("Refresh from companion") },
+                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onSyncTasksNotebook()
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Mark all open complete") },
-                                enabled = openCount > 0,
+                                enabled = openCount > 0 && !isReadOnly,
                                 leadingIcon = { Icon(Icons.Default.DoneAll, contentDescription = null) },
                                 onClick = {
                                     showOverflowMenu = false
@@ -302,6 +317,46 @@ fun TasksScreen(
                 .padding(padding)
                 .imePadding()
         ) {
+            if (!companionBanner.isNullOrBlank()) {
+                Surface(
+                    color = if (isReadOnly) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isReadOnly) Icons.Default.CloudOff else Icons.Default.CloudDone,
+                            contentDescription = null,
+                            tint = if (isReadOnly) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (isReadOnly) "$companionBanner (read-only)" else companionBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isReadOnly) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+            }
+
             // Open / Completed / All filter strip (matches webapp)
             Row(
                 modifier = Modifier
@@ -356,6 +411,7 @@ fun TasksScreen(
                             NotebookTaskGroupCard(
                                 group = group,
                                 isCollapsed = isCollapsed,
+                                isReadOnly = isReadOnly,
                                 onToggleCollapse = {
                                     collapsedGroups[group.key] = !isCollapsed
                                 },
@@ -366,6 +422,7 @@ fun TasksScreen(
                                     onOpenDocumentAtPage(doc, pageIndex)
                                 },
                                 onToggleTask = { task, checked ->
+                                    if (isReadOnly) return@NotebookTaskGroupCard
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onToggleTask(task, checked)
                                     coroutineScope.launch {
@@ -381,16 +438,19 @@ fun TasksScreen(
                                     }
                                 },
                                 onEditTask = { task ->
-                                    editingTask = task
+                                    if (!isReadOnly) {
+                                        editingTask = task
+                                    }
                                 },
                                 onDeleteTask = { task ->
+                                    if (isReadOnly) return@NotebookTaskGroupCard
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onDeleteTask(task)
                                     coroutineScope.launch {
                                         snackbarHostState.currentSnackbarData?.dismiss()
                                         val res = snackbarHostState.showSnackbar(
                                             message = "Task removed",
-                                            actionLabel = "Undo",
+                                            actionLabel = if (isCompanionMode) null else "Undo",
                                             duration = SnackbarDuration.Short
                                         )
                                         if (res == SnackbarResult.ActionPerformed) {
@@ -404,7 +464,8 @@ fun TasksScreen(
                 }
             }
 
-            // Sticky Thumb-Reach Quick-Add Bar
+            // Sticky Thumb-Reach Quick-Add Bar (hidden when read-only offline)
+            if (!isReadOnly) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 2.dp,
@@ -469,6 +530,7 @@ fun TasksScreen(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -478,6 +540,7 @@ fun TasksScreen(
 private fun NotebookTaskGroupCard(
     group: TaskNotebookGroup,
     isCollapsed: Boolean,
+    isReadOnly: Boolean = false,
     onToggleCollapse: () -> Unit,
     onOpenNotebook: (DocumentItem) -> Unit,
     onOpenPage: (DocumentItem, Int) -> Unit,
@@ -562,7 +625,7 @@ private fun NotebookTaskGroupCard(
 
                             val dismissState = rememberSwipeToDismissBoxState(
                                 confirmValueChange = { value ->
-                                    if (value == SwipeToDismissBoxValue.EndToStart) {
+                                    if (!isReadOnly && value == SwipeToDismissBoxValue.EndToStart) {
                                         onDeleteTask(task)
                                         true
                                     } else {
@@ -574,7 +637,7 @@ private fun NotebookTaskGroupCard(
                             SwipeToDismissBox(
                                 state = dismissState,
                                 enableDismissFromStartToEnd = false,
-                                enableDismissFromEndToStart = true,
+                                enableDismissFromEndToStart = !isReadOnly,
                                 backgroundContent = {
                                     Box(
                                         modifier = Modifier
@@ -594,6 +657,7 @@ private fun NotebookTaskGroupCard(
                                 TaskChecklistRow(
                                     task = task,
                                     sourceDoc = group.sourceDoc,
+                                    isReadOnly = isReadOnly,
                                     onToggle = { checked -> onToggleTask(task, checked) },
                                     onJumpToPage = { doc -> onOpenPage(doc, task.sourcePageIndex) },
                                     onEdit = { onEditTask(task) },
@@ -612,6 +676,7 @@ private fun NotebookTaskGroupCard(
 private fun TaskChecklistRow(
     task: TaskItem,
     sourceDoc: DocumentItem?,
+    isReadOnly: Boolean = false,
     onToggle: (Boolean) -> Unit,
     onJumpToPage: (DocumentItem) -> Unit,
     onEdit: () -> Unit,
@@ -621,14 +686,15 @@ private fun TaskChecklistRow(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
-            .clickable { onToggle(!task.completed) }
+            .clickable(enabled = !isReadOnly) { onToggle(!task.completed) }
             .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Full 48dp minimum touch target Checkbox
         Checkbox(
             checked = task.completed,
-            onCheckedChange = onToggle,
+            enabled = !isReadOnly,
+            onCheckedChange = if (isReadOnly) null else onToggle,
             modifier = Modifier.semantics {
                 contentDescription = if (task.completed) {
                     "Mark ${task.text} as open"
@@ -692,22 +758,24 @@ private fun TaskChecklistRow(
             }
         }
 
-        IconButton(onClick = onEdit) {
-            Icon(
-                imageVector = Icons.Rounded.Edit,
-                contentDescription = "Edit task",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier.size(18.dp)
-            )
-        }
+        if (!isReadOnly) {
+            IconButton(onClick = onEdit) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Edit task",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
 
-        IconButton(onClick = onDelete) {
-            Icon(
-                imageVector = Icons.Default.Close,
-                contentDescription = "Delete task",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier.size(18.dp)
-            )
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Delete task",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }

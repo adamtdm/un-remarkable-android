@@ -74,6 +74,12 @@ class AppSettings internal constructor(private val prefs: SharedPreferences) {
             prefs.edit().putBoolean("auto_sync", value).apply()
         }
 
+    var backgroundSyncEnabled: Boolean
+        get() = prefs.getBoolean("background_sync_enabled", false)
+        set(value) {
+            prefs.edit().putBoolean("background_sync_enabled", value).apply()
+        }
+
     var isSidebarMinimized: Boolean
         get() = prefs.getBoolean("sidebar_minimized", false)
         set(value) {
