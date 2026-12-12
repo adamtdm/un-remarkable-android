@@ -12,6 +12,12 @@ enum class PageTurnMode {
     SWIPE, TAP, BOTH
 }
 
+enum class DocumentDarkModeOverride(val label: String) {
+    AUTO("Auto"),
+    ALWAYS("Always invert"),
+    NEVER("Never")
+}
+
 enum class AccentColorPreset(val id: String, val label: String) {
     DEFAULT("default", "Default"),
     ROSE("rose", "Rose"),
@@ -152,8 +158,74 @@ class AppSettings internal constructor(private val prefs: SharedPreferences) {
         return if (prefs.contains(key)) prefs.getBoolean(key, false) else null
     }
 
-    fun setDocumentInvertPreference(docId: String, invert: Boolean) {
+    fun setDocumentInvertPreference(docId: String, invert: Boolean?) {
         if (docId.isBlank()) return
-        prefs.edit().putBoolean("doc_invert_$docId", invert).apply()
+        val key = "doc_invert_$docId"
+        if (invert == null) {
+            prefs.edit().remove(key).apply()
+        } else {
+            prefs.edit().putBoolean(key, invert).apply()
+        }
+    }
+
+    fun getDocumentDarkModeOverride(docId: String): DocumentDarkModeOverride =
+        when (getDocumentInvertPreference(docId)) {
+            true -> DocumentDarkModeOverride.ALWAYS
+            false -> DocumentDarkModeOverride.NEVER
+            null -> DocumentDarkModeOverride.AUTO
+        }
+
+    fun setDocumentDarkModeOverride(docId: String, override: DocumentDarkModeOverride) {
+        when (override) {
+            DocumentDarkModeOverride.AUTO -> setDocumentInvertPreference(docId, null)
+            DocumentDarkModeOverride.ALWAYS -> setDocumentInvertPreference(docId, true)
+            DocumentDarkModeOverride.NEVER -> setDocumentInvertPreference(docId, false)
+        }
+    }
+
+    var epubFontScale: Float
+        get() = prefs.getFloat("epub_font_scale", 1.0f).coerceIn(0.7f, 2.0f)
+        set(value) {
+            prefs.edit().putFloat("epub_font_scale", value.coerceIn(0.7f, 2.0f)).apply()
+        }
+
+    fun getEpubChapter(docId: String): Int {
+        if (docId.isBlank()) return 0
+        return prefs.getInt("epub_chapter_$docId", 0).coerceAtLeast(0)
+    }
+
+    fun setEpubChapter(docId: String, chapter: Int) {
+        if (docId.isBlank()) return
+        prefs.edit().putInt("epub_chapter_$docId", chapter.coerceAtLeast(0)).apply()
+    }
+
+    fun getEpubScrollFraction(docId: String): Float {
+        if (docId.isBlank()) return 0f
+        return prefs.getFloat("epub_scroll_$docId", 0f).coerceIn(0f, 1f)
+    }
+
+    fun setEpubScrollFraction(docId: String, fraction: Float) {
+        if (docId.isBlank()) return
+        prefs.edit().putFloat("epub_scroll_$docId", fraction.coerceIn(0f, 1f)).apply()
+    }
+
+    fun getEpubPositionTimestamp(docId: String): Long {
+        if (docId.isBlank()) return 0L
+        return prefs.getLong("epub_time_$docId", 0L)
+    }
+
+    fun setEpubPositionTimestamp(docId: String, timestampMs: Long) {
+        if (docId.isBlank()) return
+        prefs.edit().putLong("epub_time_$docId", timestampMs).apply()
+    }
+
+    fun getEpubPreferOriginalLayout(docId: String): Boolean {
+        if (docId.isBlank()) return true
+        return prefs.getBoolean("epub_prefer_pdf_$docId", true)
+    }
+
+    fun setEpubPreferOriginalLayout(docId: String, preferPdf: Boolean) {
+        if (docId.isBlank()) return
+        prefs.edit().putBoolean("epub_prefer_pdf_$docId", preferPdf).apply()
     }
 }

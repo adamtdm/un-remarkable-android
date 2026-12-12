@@ -96,4 +96,26 @@ class DocumentExporterTest {
         assertEquals(expected, md)
         assertNull(DocumentExporter.formatHighlightsMarkdown("Empty", listOf(1 to Highlight("  "))))
     }
+
+    @Test
+    fun `collectFolderDocuments walks nested folders safely, skips trash, and deduplicates zip names`() {
+        val rootFolder = DocumentItem(id = "f-root", visibleName = "Courses", isFolder = true)
+        val subFolder = DocumentItem(id = "f-sub", visibleName = "Week 1/Intro", parent = "f-root", isFolder = true)
+        val cycleFolder = DocumentItem(id = "f-cycle", visibleName = "Loop", parent = "f-sub", isFolder = true)
+        val doc1 = DocumentItem(id = "d1", visibleName = "Syllabus", parent = "f-root")
+        val doc2 = DocumentItem(id = "d2", visibleName = "Notes", parent = "f-sub")
+        val trashed = DocumentItem(id = "d3", visibleName = "Old", parent = "f-root", deleted = true)
+        val outside = DocumentItem(id = "d4", visibleName = "Other", parent = "")
+
+        val collected = DocumentExporter.collectFolderDocuments(
+            folder = rootFolder,
+            allDocuments = listOf(rootFolder, subFolder, cycleFolder, doc1, doc2, trashed, outside)
+        )
+        assertEquals(listOf("" to "d1", "Week 1Intro" to "d2"), collected.map { it.first to it.second.id })
+
+        val used = mutableSetOf<String>()
+        assertEquals("Notes_annotated.pdf", DocumentExporter.uniqueZipEntryName("Notes_annotated.pdf", used))
+        assertEquals("Notes_annotated_2.pdf", DocumentExporter.uniqueZipEntryName("Notes_annotated.pdf", used))
+        assertEquals("Notes_annotated_3.pdf", DocumentExporter.uniqueZipEntryName("Notes_annotated.pdf", used))
+    }
 }

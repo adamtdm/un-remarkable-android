@@ -25,4 +25,16 @@ class LongPageTest {
         val long = page(5000f).contentHeight
         assertTrue(long > 5000 && long % 624 == 0)
     }
+
+    @Test fun `bounds include highlights and measured text but exclude erasers`() {
+        val eraser = Stroke(ToolType.ERASER, PenColor.BLACK, 1f, listOf(StrokePoint(0f, 9000f)))
+        val page = Page(layers = listOf(Layer("Erased", listOf(eraser))))
+        assertEquals(1872, page.contentHeight)
+        assertEquals(2496, page.copy(highlights = listOf(HighlightRect(0f, 1800f, 20f, 150f))).contentHeight)
+        val typed = page.copy(typedParagraphs = listOf(TypedParagraph("Wrapped text")))
+        assertEquals(3120, typed.heightForText(2600f))
+        assertEquals(1872, typed.height)
+        assertEquals(1872, page(1752f).contentHeight)
+        assertEquals(2496, page(1753f).contentHeight)
+    }
 }

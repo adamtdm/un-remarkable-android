@@ -1,0 +1,632 @@
+{
+  "version": 1,
+  "note": "palette_pairs from rmcompanion.render.palette.lookup_color. vectors from the independent Python OKLCH implementation in docs/tools/generate_oklch_vectors.py.",
+  "palette_pairs": [
+    {
+      "pen_color_id": 0,
+      "light_rgb": [
+        24,
+        24,
+        27
+      ],
+      "dark_rgb": [
+        244,
+        244,
+        245
+      ]
+    },
+    {
+      "pen_color_id": 1,
+      "light_rgb": [
+        140,
+        140,
+        145
+      ],
+      "dark_rgb": [
+        161,
+        161,
+        170
+      ]
+    },
+    {
+      "pen_color_id": 2,
+      "light_rgb": [
+        255,
+        255,
+        255
+      ],
+      "dark_rgb": [
+        39,
+        39,
+        42
+      ]
+    },
+    {
+      "pen_color_id": 3,
+      "light_rgb": [
+        234,
+        179,
+        8
+      ],
+      "dark_rgb": [
+        253,
+        224,
+        71
+      ]
+    },
+    {
+      "pen_color_id": 4,
+      "light_rgb": [
+        34,
+        197,
+        94
+      ],
+      "dark_rgb": [
+        74,
+        222,
+        128
+      ]
+    },
+    {
+      "pen_color_id": 5,
+      "light_rgb": [
+        244,
+        114,
+        182
+      ],
+      "dark_rgb": [
+        244,
+        114,
+        182
+      ]
+    },
+    {
+      "pen_color_id": 6,
+      "light_rgb": [
+        37,
+        99,
+        235
+      ],
+      "dark_rgb": [
+        96,
+        165,
+        250
+      ]
+    },
+    {
+      "pen_color_id": 7,
+      "light_rgb": [
+        220,
+        38,
+        38
+      ],
+      "dark_rgb": [
+        248,
+        113,
+        113
+      ]
+    },
+    {
+      "pen_color_id": 8,
+      "light_rgb": [
+        115,
+        115,
+        120
+      ],
+      "dark_rgb": [
+        161,
+        161,
+        170
+      ]
+    },
+    {
+      "pen_color_id": 10,
+      "light_rgb": [
+        132,
+        204,
+        22
+      ],
+      "dark_rgb": [
+        163,
+        230,
+        53
+      ]
+    },
+    {
+      "pen_color_id": 11,
+      "light_rgb": [
+        6,
+        182,
+        212
+      ],
+      "dark_rgb": [
+        56,
+        189,
+        248
+      ]
+    },
+    {
+      "pen_color_id": 12,
+      "light_rgb": [
+        168,
+        85,
+        247
+      ],
+      "dark_rgb": [
+        192,
+        132,
+        252
+      ]
+    },
+    {
+      "pen_color_id": 13,
+      "light_rgb": [
+        250,
+        204,
+        21
+      ],
+      "dark_rgb": [
+        254,
+        240,
+        138
+      ]
+    }
+  ],
+  "vectors": [
+    {
+      "name": "pure_black",
+      "input_rgb": [
+        0,
+        0,
+        0
+      ],
+      "dark_rgb": [
+        255,
+        255,
+        255
+      ]
+    },
+    {
+      "name": "pure_white",
+      "input_rgb": [
+        255,
+        255,
+        255
+      ],
+      "dark_rgb": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "gray_32",
+      "input_rgb": [
+        32,
+        32,
+        32
+      ],
+      "dark_rgb": [
+        176,
+        176,
+        176
+      ]
+    },
+    {
+      "name": "gray_64",
+      "input_rgb": [
+        64,
+        64,
+        64
+      ],
+      "dark_rgb": [
+        137,
+        137,
+        137
+      ]
+    },
+    {
+      "name": "gray_128",
+      "input_rgb": [
+        128,
+        128,
+        128
+      ],
+      "dark_rgb": [
+        72,
+        72,
+        72
+      ]
+    },
+    {
+      "name": "gray_192",
+      "input_rgb": [
+        192,
+        192,
+        192
+      ],
+      "dark_rgb": [
+        20,
+        20,
+        20
+      ]
+    },
+    {
+      "name": "gray_240",
+      "input_rgb": [
+        240,
+        240,
+        240
+      ],
+      "dark_rgb": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "pure_red",
+      "input_rgb": [
+        255,
+        0,
+        0
+      ],
+      "dark_rgb": [
+        126,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "pure_green",
+      "input_rgb": [
+        0,
+        255,
+        0
+      ],
+      "dark_rgb": [
+        0,
+        12,
+        0
+      ]
+    },
+    {
+      "name": "pure_blue",
+      "input_rgb": [
+        0,
+        0,
+        255
+      ],
+      "dark_rgb": [
+        31,
+        91,
+        255
+      ]
+    },
+    {
+      "name": "pure_cyan",
+      "input_rgb": [
+        0,
+        255,
+        255
+      ],
+      "dark_rgb": [
+        0,
+        4,
+        4
+      ]
+    },
+    {
+      "name": "pure_magenta",
+      "input_rgb": [
+        255,
+        0,
+        255
+      ],
+      "dark_rgb": [
+        78,
+        0,
+        78
+      ]
+    },
+    {
+      "name": "pure_yellow",
+      "input_rgb": [
+        255,
+        255,
+        0
+      ],
+      "dark_rgb": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "dark_navy",
+      "input_rgb": [
+        15,
+        23,
+        82
+      ],
+      "dark_rgb": [
+        149,
+        172,
+        244
+      ]
+    },
+    {
+      "name": "dark_maroon",
+      "input_rgb": [
+        127,
+        29,
+        29
+      ],
+      "dark_rgb": [
+        196,
+        94,
+        87
+      ]
+    },
+    {
+      "name": "dark_forest",
+      "input_rgb": [
+        20,
+        83,
+        45
+      ],
+      "dark_rgb": [
+        86,
+        146,
+        104
+      ]
+    },
+    {
+      "name": "dark_purple",
+      "input_rgb": [
+        76,
+        29,
+        149
+      ],
+      "dark_rgb": [
+        142,
+        107,
+        229
+      ]
+    },
+    {
+      "name": "pastel_cream",
+      "input_rgb": [
+        254,
+        249,
+        195
+      ],
+      "dark_rgb": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "pastel_sky",
+      "input_rgb": [
+        219,
+        234,
+        254
+      ],
+      "dark_rgb": [
+        0,
+        1,
+        4
+      ]
+    },
+    {
+      "name": "pastel_rose",
+      "input_rgb": [
+        252,
+        231,
+        243
+      ],
+      "dark_rgb": [
+        2,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "warm_orange",
+      "input_rgb": [
+        234,
+        88,
+        12
+      ],
+      "dark_rgb": [
+        104,
+        33,
+        0
+      ]
+    },
+    {
+      "name": "teal_ink",
+      "input_rgb": [
+        13,
+        148,
+        136
+      ],
+      "dark_rgb": [
+        0,
+        84,
+        76
+      ]
+    },
+    {
+      "name": "rm_palette_0",
+      "input_rgb": [
+        24,
+        24,
+        27
+      ],
+      "dark_rgb": [
+        186,
+        186,
+        190
+      ]
+    },
+    {
+      "name": "rm_palette_1",
+      "input_rgb": [
+        140,
+        140,
+        145
+      ],
+      "dark_rgb": [
+        60,
+        60,
+        64
+      ]
+    },
+    {
+      "name": "rm_palette_2",
+      "input_rgb": [
+        255,
+        255,
+        255
+      ],
+      "dark_rgb": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "rm_palette_3",
+      "input_rgb": [
+        234,
+        179,
+        8
+      ],
+      "dark_rgb": [
+        32,
+        21,
+        0
+      ]
+    },
+    {
+      "name": "rm_palette_4",
+      "input_rgb": [
+        34,
+        197,
+        94
+      ],
+      "dark_rgb": [
+        0,
+        50,
+        17
+      ]
+    },
+    {
+      "name": "rm_palette_5",
+      "input_rgb": [
+        244,
+        114,
+        182
+      ],
+      "dark_rgb": [
+        76,
+        0,
+        47
+      ]
+    },
+    {
+      "name": "rm_palette_6",
+      "input_rgb": [
+        37,
+        99,
+        235
+      ],
+      "dark_rgb": [
+        7,
+        68,
+        203
+      ]
+    },
+    {
+      "name": "rm_palette_7",
+      "input_rgb": [
+        220,
+        38,
+        38
+      ],
+      "dark_rgb": [
+        150,
+        0,
+        11
+      ]
+    },
+    {
+      "name": "rm_palette_8",
+      "input_rgb": [
+        115,
+        115,
+        120
+      ],
+      "dark_rgb": [
+        83,
+        83,
+        87
+      ]
+    },
+    {
+      "name": "rm_palette_10",
+      "input_rgb": [
+        132,
+        204,
+        22
+      ],
+      "dark_rgb": [
+        18,
+        35,
+        0
+      ]
+    },
+    {
+      "name": "rm_palette_11",
+      "input_rgb": [
+        6,
+        182,
+        212
+      ],
+      "dark_rgb": [
+        0,
+        48,
+        58
+      ]
+    },
+    {
+      "name": "rm_palette_12",
+      "input_rgb": [
+        168,
+        85,
+        247
+      ],
+      "dark_rgb": [
+        89,
+        0,
+        145
+      ]
+    },
+    {
+      "name": "rm_palette_13",
+      "input_rgb": [
+        250,
+        204,
+        21
+      ],
+      "dark_rgb": [
+        13,
+        8,
+        0
+      ]
+    }
+  ]
+}

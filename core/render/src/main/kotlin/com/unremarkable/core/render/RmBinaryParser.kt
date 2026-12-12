@@ -88,32 +88,32 @@ object RmBinaryParser {
     private fun parseLegacy(bytes: ByteArray, isV5: Boolean): Page? {
         return try {
             val buf = ByteBuffer.wrap(bytes, HEADER_LEN, bytes.size - HEADER_LEN).order(ByteOrder.LITTLE_ENDIAN)
-            if (buf.remaining() < 4) return Page()
-            val numLayers = buf.int.coerceIn(0, 64)
+            if (buf.remaining() < 4) return null
+            val numLayers = buf.int.takeIf { it in 0..64 } ?: return null
             val layers = ArrayList<Layer>(numLayers)
 
             for (l in 0 until numLayers) {
-                if (buf.remaining() < 4) break
-                val numStrokes = buf.int.coerceIn(0, 100_000)
+                if (buf.remaining() < 4) return null
+                val numStrokes = buf.int.takeIf { it in 0..100_000 } ?: return null
                 val strokes = ArrayList<Stroke>(numStrokes.coerceAtMost(1024))
                 for (s in 0 until numStrokes) {
                     val headerBytes = if (isV5) 24 else 20
-                    if (buf.remaining() < headerBytes) break
+                    if (buf.remaining() < headerBytes) return null
                     val penId = buf.int
                     val colorId = buf.int
                     buf.int // unknown1
                     val baseWidth = buf.float
                     if (isV5) buf.int // unknown2
-                    val numPoints = buf.int.coerceIn(0, 200_000)
+                    val numPoints = buf.int.takeIf { it in 0..200_000 } ?: return null
                     val pts = ArrayList<StrokePoint>(numPoints.coerceAtMost(4096))
                     for (p in 0 until numPoints) {
-                        if (buf.remaining() < 24) break
+                        if (buf.remaining() < 24) return null
                         val x = buf.float
                         val y = buf.float
                         val speed = buf.float
                         val direction = buf.float
                         val width = buf.float
-                        val pressure = buf.float
+                        val pressure = buf.float.coerceIn(0f, 1f)
                         pts.add(StrokePoint(x, y, speed, direction, width, pressure))
                     }
                     if (pts.isNotEmpty()) {
@@ -513,24 +513,18 @@ object RmBinaryParser {
             }
         }
 
-        // Detect RM2 (1404x1872) vs Paper Pro (1620x2160) when SceneInfo omits paper_size
-        val (pageW, pageH) = paperSize ?: run {
-            var exceedsRm2 = false
-            for (layer in layers) {
-                for (s in layer.strokes) {
-                    for (pt in s.points) {
-                        // Only width tells the tablets apart: ink below the frame is a scrolled, longer page.
-                        if (abs(pt.x) > 706f) {
-                            exceedsRm2 = true
-                            break
-                        }
-                    }
-                    if (exceedsRm2) break
-                }
-                if (exceedsRm2) break
-            }
-            if (exceedsRm2) Page.PAPER_PRO_WIDTH to Page.PAPER_PRO_HEIGHT
-            else Page.DEFAULT_WIDTH to Page.DEFAULT_HEIGHT
+        // SceneInfo is optional, and files written by other tools may declare RM2 size even when
+        // later written on a Paper Pro. Ink wider than the RM2 frame (|x| > 706) means Paper Pro.
+        // (Ink below the frame is a scrolled, extended page, not a wider tablet.)
+        val exceedsRm2 = layers.any { layer ->
+            layer.strokes.any { stroke -> stroke.points.any { abs(it.x) > 706f } }
+        }
+        val (pageW, pageH) = if (paperSize != null && !(exceedsRm2 && paperSize.first <= Page.DEFAULT_WIDTH)) {
+            paperSize
+        } else if (exceedsRm2) {
+            Page.PAPER_PRO_WIDTH to Page.PAPER_PRO_HEIGHT
+        } else {
+            Page.DEFAULT_WIDTH to Page.DEFAULT_HEIGHT
         }
 
         val pastedImages = mutableListOf<PastedImage>()

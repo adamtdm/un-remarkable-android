@@ -94,4 +94,15 @@ class DocumentMetadataTest {
         repo.clearPageSyncPending("doc-1")
         assertFalse(repo.getPendingPageSyncDocIds().contains("doc-1"))
     }
+
+    @Test
+    fun `needsOptimization matches container 30MB and 150 page thresholds`() {
+        val mb = 1024L * 1024L
+        assertFalse(DocumentItem(id = "f", visibleName = "Folder", isFolder = true, sizeBytes = 90 * mb, pageCount = 500).needsOptimization())
+        assertFalse(DocumentItem(id = "small", visibleName = "Small", fileType = "pdf", sizeBytes = 30 * mb, pageCount = 150).needsOptimization())
+        assertTrue(DocumentItem(id = "heavy-size", visibleName = "Heavy", fileType = "pdf", sizeBytes = 30 * mb + 1, pageCount = 10).needsOptimization())
+        assertTrue(DocumentItem(id = "heavy-pages", visibleName = "Long", fileType = "pdf", sizeBytes = 5 * mb, pageCount = 151).needsOptimization())
+        assertTrue(DocumentItem(id = "heavy-epub", visibleName = "Comic EPUB", fileType = "epub", sizeBytes = 15 * mb + 1, pageCount = 40).needsOptimization())
+        assertTrue(DocumentItem(id = "cached-heavy", visibleName = "Local", fileType = "pdf").needsOptimization(cachedSizeBytes = 31 * mb))
+    }
 }

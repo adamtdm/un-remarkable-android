@@ -2,9 +2,6 @@ package com.unremarkable.android.ui.screens
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Paint
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -56,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.unremarkable.android.epub.EpubBook
 import com.unremarkable.android.render.DocumentExporter
 import com.unremarkable.android.render.PdfDocumentRenderer
 import com.unremarkable.android.render.PdfOutlineParser
@@ -63,6 +61,7 @@ import com.unremarkable.android.render.RmPageCanvasRenderer
 import com.unremarkable.android.render.TocEntry
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
+import com.unremarkable.android.storage.DocumentDarkModeOverride
 import com.unremarkable.android.storage.PageTurnMode
 import com.unremarkable.android.ui.components.*
 import com.unremarkable.android.ui.theme.BasaltBgPrimary
@@ -156,18 +155,26 @@ fun ReaderScreen(
             document.visibleName.contains("comic", ignoreCase = true)
     }
 
-    // Per-file persisted inversion preference (null = automatic based on app theme & artwork detection)
-    var userInvertOverride by remember(document.id) {
-        mutableStateOf(appSettings?.getDocumentInvertPreference(document.id))
+    // Per-file persisted dark-mode override (Auto / Always invert / Never)
+    var darkModeOverride by remember(document.id) {
+        mutableStateOf(appSettings?.getDocumentDarkModeOverride(document.id) ?: DocumentDarkModeOverride.AUTO)
     }
     var autoDetectedArtwork by remember(document.id) { mutableStateOf(isComicTag) }
-    val effectiveInvert = userInvertOverride ?: (isAppDark && !autoDetectedArtwork)
+    val effectiveInvert = when (darkModeOverride) {
+        DocumentDarkModeOverride.ALWAYS -> true
+        DocumentDarkModeOverride.NEVER -> false
+        DocumentDarkModeOverride.AUTO -> isAppDark && !autoDetectedArtwork
+    }
+    var showDarkModeMenu by remember { mutableStateOf(false) }
 
-    fun toggleInvertForDocument() {
-        val next = !effectiveInvert
-        userInvertOverride = next
-        appSettings?.setDocumentInvertPreference(document.id, next)
-        val msg = if (next) "Page inversion on (saved for this file)" else "Original colors kept (saved for this file)"
+    fun setDarkModeOverrideForDocument(next: DocumentDarkModeOverride) {
+        darkModeOverride = next
+        appSettings?.setDocumentDarkModeOverride(document.id, next)
+        val msg = when (next) {
+            DocumentDarkModeOverride.AUTO -> "Dark mode: Auto (saved for this file)"
+            DocumentDarkModeOverride.ALWAYS -> "Dark mode: Always invert (saved for this file)"
+            DocumentDarkModeOverride.NEVER -> "Dark mode: Original colors (saved for this file)"
+        }
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     }
 
@@ -269,19 +276,23 @@ fun ReaderScreen(
         }
     }
 
-    // Payload detection: PDF, EPUB, or native .rm Notebook
+    // Payload detection: PDF ("original layout"), reflowable EPUB, or native .rm Notebook
     val pdfEntry = remember(document.id, document.subfiles) {
         document.subfiles.entries.find { it.key.endsWith(".pdf", ignoreCase = true) }
     }
     val pdfHash = pdfEntry?.value ?: if (document.fileType.equals("pdf", ignoreCase = true)) document.hash.takeIf { it.isNotBlank() } else null
-    val epubEntry = remember(document.id, document.subfiles, pdfHash) {
-        if (pdfHash == null) document.subfiles.entries.find { it.key.endsWith(".epub", ignoreCase = true) } else null
+    val epubEntry = remember(document.id, document.subfiles) {
+        document.subfiles.entries.find { it.key.endsWith(".epub", ignoreCase = true) }
     }
     val epubHash = epubEntry?.value ?: if (pdfHash == null && document.fileType.equals("epub", ignoreCase = true)) document.hash.takeIf { it.isNotBlank() } else null
+    var preferOriginalPdfLayout by remember(document.id) {
+        mutableStateOf(appSettings?.getEpubPreferOriginalLayout(document.id) ?: true)
+    }
+    val useReflowableEpub = !epubHash.isNullOrBlank() && (pdfHash.isNullOrBlank() || !preferOriginalPdfLayout)
 
     var pdfRenderer by remember(document.id, pdfHash) { mutableStateOf<PdfDocumentRenderer?>(null) }
-    var epubPages by remember(document.id, epubHash) { mutableStateOf<List<List<String>>>(emptyList()) }
-    var isLoadingFile by remember(document.id, pdfHash, epubHash) {
+    var epubBook by remember(document.id, epubHash) { mutableStateOf<EpubBook?>(null) }
+    var isLoadingFile by remember(document.id, pdfHash, epubHash, useReflowableEpub) {
         mutableStateOf(blobStore != null && (!pdfHash.isNullOrBlank() || !epubHash.isNullOrBlank()))
     }
     var loadError by remember(document.id) { mutableStateOf<String?>(null) }
@@ -297,14 +308,42 @@ fun ReaderScreen(
     var isPageRendering by remember(document.id) { mutableStateOf(false) }
 
     // Download & open base PDF or EPUB container on-demand
-    LaunchedEffect(document.id, pdfHash, epubHash, retryToken) {
+    LaunchedEffect(document.id, pdfHash, epubHash, useReflowableEpub, retryToken) {
         loadError = null
         if (blobStore == null) {
             isLoadingFile = false
             return@LaunchedEffect
         }
 
-        if (!pdfHash.isNullOrBlank()) {
+        if (useReflowableEpub && !epubHash.isNullOrBlank()) {
+            isLoadingFile = true
+            try {
+                val blobFile = blobStore.getBlobFile(epubHash)
+                if (!blobFile.exists() || blobFile.length() == 0L) {
+                    if (cloudClient != null) {
+                        try {
+                            cloudClient.downloadBlobToFile(epubHash, blobFile, epubEntry?.key ?: "${document.id}.epub")
+                        } catch (e: Exception) {
+                            loadError = e.message ?: "Unable to download EPUB from reMarkable Cloud"
+                        }
+                    } else {
+                        loadError = "Connect to reMarkable Cloud to download this EPUB"
+                    }
+                }
+                if (blobFile.exists() && blobFile.length() > 0L) {
+                    val opened = withContext(Dispatchers.Default) {
+                        runCatching { EpubBook.open(blobFile) }
+                    }
+                    opened.onSuccess { book ->
+                        epubBook = book
+                    }.onFailure { err ->
+                        loadError = err.message ?: "EPUB file could not be opened"
+                    }
+                }
+            } finally {
+                isLoadingFile = false
+            }
+        } else if (!pdfHash.isNullOrBlank()) {
             isLoadingFile = true
             try {
                 val blobFile = blobStore.getBlobFile(pdfHash)
@@ -326,33 +365,6 @@ fun ReaderScreen(
                         totalPages = maxOf(document.pages.size, opened.pageCount, 1)
                     } else {
                         loadError = "PDF file could not be opened"
-                    }
-                }
-            } finally {
-                isLoadingFile = false
-            }
-        } else if (!epubHash.isNullOrBlank()) {
-            isLoadingFile = true
-            try {
-                val blobFile = blobStore.getBlobFile(epubHash)
-                if (!blobFile.exists() || blobFile.length() == 0L) {
-                    if (cloudClient != null) {
-                        try {
-                            cloudClient.downloadBlobToFile(epubHash, blobFile, epubEntry?.key ?: "${document.id}.epub")
-                        } catch (e: Exception) {
-                            loadError = e.message ?: "Unable to download EPUB from reMarkable Cloud"
-                        }
-                    } else {
-                        loadError = "Connect to reMarkable Cloud to download this EPUB"
-                    }
-                }
-                if (blobFile.exists() && blobFile.length() > 0L) {
-                    val extracted = withContext(Dispatchers.Default) {
-                        RmPageCanvasRenderer.extractEpubPages(blobFile)
-                    }
-                    epubPages = extracted
-                    if (extracted.isNotEmpty()) {
-                        totalPages = maxOf(extracted.size, document.pages.size, 1)
                     }
                 }
             } finally {
@@ -427,57 +439,39 @@ fun ReaderScreen(
                     if (pageIsArtwork && !autoDetectedArtwork) {
                         withContext(Dispatchers.Main) { autoDetectedArtwork = true }
                     }
-                    val shouldInvertColors = userInvertOverride ?: (isAppDark && !pageIsArtwork)
-                    val outBmp = if (shouldInvertColors || rmPage != null) {
-                        val mutable = Bitmap.createBitmap(rawPdfBmp.width, rawPdfBmp.height, Bitmap.Config.ARGB_8888)
-                        val canvas = Canvas(mutable)
-                        val pdfPaint = if (shouldInvertColors) {
-                            Paint().apply {
-                                colorFilter = ColorMatrixColorFilter(
-                                    ColorMatrix(
-                                        floatArrayOf(
-                                            -0.85f, 0f, 0f, 0f, 232f,
-                                            0f, -0.85f, 0f, 0f, 232f,
-                                            0f, 0f, -0.85f, 0f, 235f,
-                                            0f, 0f, 0f, 1f, 0f
-                                        )
-                                    )
-                                )
-                            }
-                        } else null
-                        canvas.drawBitmap(rawPdfBmp, 0f, 0f, pdfPaint)
-                        rawPdfBmp.recycle()
-                        if (rmPage != null) {
-                            RmPageCanvasRenderer.drawRmOverlay(
-                                canvas = canvas,
-                                rmPage = rmPage,
-                                darkMode = shouldInvertColors,
-                                targetWidth = mutable.width,
-                                targetHeight = mutable.height,
-                                imageResolver = imageResolver
-                            )
+                    val shouldInvertColors = when (darkModeOverride) {
+                        DocumentDarkModeOverride.ALWAYS -> true
+                        DocumentDarkModeOverride.NEVER -> false
+                        DocumentDarkModeOverride.AUTO -> isAppDark && !pageIsArtwork
+                    }
+                    val baseBmp = if (shouldInvertColors) {
+                        RmPageCanvasRenderer.invertBitmapForDarkMode(rawPdfBmp).also {
+                            if (!rawPdfBmp.isRecycled) rawPdfBmp.recycle()
                         }
-                        mutable
                     } else {
                         rawPdfBmp
                     }
-                    outBmp
-                }
-
-                epubPages.isNotEmpty() -> {
-                    val lines = epubPages.getOrElse(pageIdx.coerceIn(0, epubPages.lastIndex)) { emptyList() }
-                    val bmp = RmPageCanvasRenderer.renderEpubTextPage(lines, pageNum, totalPages, effectiveInvert)
-                    if (rmPage != null) {
+                    val outBmp = if (rmPage != null) {
+                        val mutable = if (baseBmp.isMutable) {
+                            baseBmp
+                        } else {
+                            baseBmp.copy(Bitmap.Config.ARGB_8888, true).also {
+                                if (!baseBmp.isRecycled) baseBmp.recycle()
+                            }
+                        }
                         RmPageCanvasRenderer.drawRmOverlay(
-                            canvas = Canvas(bmp),
+                            canvas = Canvas(mutable),
                             rmPage = rmPage,
-                            darkMode = effectiveInvert,
-                            targetWidth = bmp.width,
-                            targetHeight = bmp.height,
+                            darkMode = shouldInvertColors,
+                            targetWidth = mutable.width,
+                            targetHeight = mutable.height,
                             imageResolver = imageResolver
                         )
+                        mutable
+                    } else {
+                        baseBmp
                     }
-                    bmp
+                    outBmp
                 }
 
                 else -> {
@@ -495,8 +489,8 @@ fun ReaderScreen(
     }
 
     // Render active page(s) and prefetch adjacent .rm blobs in background
-    LaunchedEffect(document.id, leftPage, rightPage, pdfRenderer, epubPages, isLoadingFile, isAppDark, userInvertOverride, retryToken, isScrollMode) {
-        if (isLoadingFile || isScrollMode) return@LaunchedEffect
+    LaunchedEffect(document.id, leftPage, rightPage, pdfRenderer, useReflowableEpub, isLoadingFile, isAppDark, darkModeOverride, retryToken, isScrollMode) {
+        if (isLoadingFile || isScrollMode || useReflowableEpub) return@LaunchedEffect
         isPageRendering = true
         val nextLeft = loadCompositePage(leftPage)
         val nextRight = rightPage?.let { loadCompositePage(it) }
@@ -608,6 +602,28 @@ fun ReaderScreen(
     val latestIsRtl by rememberUpdatedState(isRtl)
 
 
+    if (useReflowableEpub && !isLoadingFile && loadError == null && epubBook != null) {
+        EpubReaderView(
+            document = document,
+            book = epubBook!!,
+            isAppDark = isAppDark,
+            darkModeOverride = darkModeOverride,
+            onDarkModeOverrideChanged = { setDarkModeOverrideForDocument(it) },
+            appSettings = appSettings,
+            hasOriginalPdfLayout = !pdfHash.isNullOrBlank(),
+            onSwitchToOriginalLayout = if (!pdfHash.isNullOrBlank()) {
+                {
+                    preferOriginalPdfLayout = true
+                    appSettings?.setEpubPreferOriginalLayout(document.id, true)
+                }
+            } else null,
+            onPageChanged = onPageChanged,
+            onBack = onBack,
+            modifier = modifier
+        )
+        return
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -620,6 +636,7 @@ fun ReaderScreen(
                     // The sibling tap detector consumes down; swipes must still observe it.
                     val down = awaitFirstDown(requireUnconsumed = false)
                     var wasMultiTouch = false
+                    var consumedByVerticalScroll = false
                     val startPos = down.position
                     var lastPos = down.position
 
@@ -644,6 +661,9 @@ fun ReaderScreen(
                             }
                         } else if (pressed.size == 1 && !wasMultiTouch) {
                             val current = pressed.first()
+                            if (current.isConsumed && current.positionChanged()) {
+                                consumedByVerticalScroll = true
+                            }
                             lastPos = current.position
                             if (zoomScale > 1.04f) {
                                 val pan = event.calculatePan()
@@ -653,8 +673,12 @@ fun ReaderScreen(
                                 }
                             }
                         }
-                        if (!wasMultiTouch && abs(lastPos.x - startPos.x) > swipeThresholdPx &&
-                            abs(lastPos.x - startPos.x) > abs(lastPos.y - startPos.y) * 1.25f) {
+                        if (!wasMultiTouch && isHorizontalPageSwipe(
+                                dx = lastPos.x - startPos.x,
+                                dy = lastPos.y - startPos.y,
+                                thresholdPx = swipeThresholdPx,
+                                consumedByVerticalScroll = consumedByVerticalScroll
+                            )) {
                             event.changes.forEach { it.consume() }
                         }
                     } while (event.changes.any { it.pressed })
@@ -667,7 +691,7 @@ fun ReaderScreen(
                     if (canSwipeTurn && !wasMultiTouch && zoomScale <= 1.04f) {
                         val totalSwipeX = lastPos.x - startPos.x
                         val totalSwipeY = lastPos.y - startPos.y
-                        if (abs(totalSwipeX) > swipeThresholdPx && abs(totalSwipeX) > abs(totalSwipeY) * 1.25f) {
+                        if (isHorizontalPageSwipe(totalSwipeX, totalSwipeY, swipeThresholdPx, consumedByVerticalScroll)) {
                             latestTurnPage((totalSwipeX < 0) != latestIsRtl)
                         }
                     }
@@ -760,7 +784,7 @@ fun ReaderScreen(
                     key(document.id) {
                         ContinuousDocumentReader(
                             totalPages = totalPages, currentPage = currentPage,
-                            renderKey = listOf(pdfRenderer, epubPages, isAppDark, userInvertOverride, retryToken),
+                            renderKey = listOf(pdfRenderer, isAppDark, darkModeOverride, retryToken),
                             loadPage = { loadCompositePage(it) },
                             onPageVisible = { currentPage = it },
                             annotationStore = annotationStore, documentId = document.id,
@@ -937,18 +961,45 @@ fun ReaderScreen(
                             )
                         }
 
-                        // Per-File Page Inversion Toggle (matches Docker btnPageDarkToggle)
-                        IconButton(
-                            onClick = { toggleInvertForDocument() },
-                            colors = IconButtonDefaults.iconButtonColors(
-                                containerColor = if (effectiveInvert) Color.White.copy(alpha = 0.14f) else Color.Transparent,
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Icon(
-                                imageVector = if (effectiveInvert) Icons.Default.InvertColors else Icons.Default.InvertColorsOff,
-                                contentDescription = if (effectiveInvert) "Disable Page Inversion" else "Invert Page Colors"
-                            )
+                        // Per-File Dark-Mode Override (Auto / Always invert / Never)
+                        Box {
+                            IconButton(
+                                onClick = { showDarkModeMenu = true },
+                                colors = IconButtonDefaults.iconButtonColors(
+                                    containerColor = if (darkModeOverride != DocumentDarkModeOverride.AUTO || effectiveInvert) {
+                                        Color.White.copy(alpha = 0.14f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = when (darkModeOverride) {
+                                        DocumentDarkModeOverride.AUTO -> Icons.Default.Contrast
+                                        DocumentDarkModeOverride.ALWAYS -> Icons.Default.InvertColors
+                                        DocumentDarkModeOverride.NEVER -> Icons.Default.InvertColorsOff
+                                    },
+                                    contentDescription = "Dark mode: ${darkModeOverride.label}"
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showDarkModeMenu,
+                                onDismissRequest = { showDarkModeMenu = false }
+                            ) {
+                                DocumentDarkModeOverride.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = { Text(mode.label) },
+                                        trailingIcon = if (mode == darkModeOverride) {
+                                            { Icon(Icons.Default.Check, contentDescription = null) }
+                                        } else null,
+                                        onClick = {
+                                            showDarkModeMenu = false
+                                            setDarkModeOverrideForDocument(mode)
+                                        }
+                                    )
+                                }
+                            }
                         }
 
                         // Stylus / Touch Drawing Toggle
@@ -1019,19 +1070,36 @@ fun ReaderScreen(
                                         showOverflowMenu = false
                                     }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("Invert Page Colors: ${if (effectiveInvert) "On" else "Off"}") },
-                                    leadingIcon = {
-                                        Icon(
-                                            if (effectiveInvert) Icons.Default.InvertColors else Icons.Default.InvertColorsOff,
-                                            contentDescription = null
-                                        )
-                                    },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        toggleInvertForDocument()
-                                    }
-                                )
+                                DocumentDarkModeOverride.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = { Text("${if (mode == darkModeOverride) "✓ " else ""}Dark mode: ${mode.label}") },
+                                        leadingIcon = {
+                                            Icon(
+                                                when (mode) {
+                                                    DocumentDarkModeOverride.AUTO -> Icons.Default.Contrast
+                                                    DocumentDarkModeOverride.ALWAYS -> Icons.Default.InvertColors
+                                                    DocumentDarkModeOverride.NEVER -> Icons.Default.InvertColorsOff
+                                                },
+                                                contentDescription = null
+                                            )
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            setDarkModeOverrideForDocument(mode)
+                                        }
+                                    )
+                                }
+                                if (!epubHash.isNullOrBlank() && !pdfHash.isNullOrBlank()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Reflowable EPUB View") },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            preferOriginalPdfLayout = false
+                                            appSettings?.setEpubPreferOriginalLayout(document.id, false)
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text(if (fitMode == FitMode.FIT_PAGE) "Fit Width" else "Fit Page") },
                                     leadingIcon = { Icon(Icons.Default.FitScreen, contentDescription = null) },
@@ -1316,7 +1384,6 @@ fun ReaderScreen(
                 totalPages = totalPages,
                 currentPage = currentPage,
                 pdfRenderer = pdfRenderer,
-                epubPages = epubPages,
                 blobStore = blobStore,
                 annotationStore = annotationStore,
                 onSelectPage = { currentPage = it },
@@ -1410,7 +1477,7 @@ private fun ReaderPageCard(
                 color = if (isStageDark) Color.White else MaterialTheme.colorScheme.primary
             )
         } else {
-            val pageRatio = (bitmap.width.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)).coerceIn(0.2f, 5f)
+            val pageRatio = (bitmap.width.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)).coerceIn(0.05f, 5f)
             val pageBorderModifier = if (!isStageDark && !isPageInverted) {
                 Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -1523,6 +1590,18 @@ internal fun isArtworkOrComicBitmap(bmp: Bitmap): Boolean {
     return whiteFraction < 0.55f || colorFraction > 0.18f
 }
 
+
+internal fun isHorizontalPageSwipe(
+    dx: Float,
+    dy: Float,
+    thresholdPx: Float,
+    consumedByVerticalScroll: Boolean = false
+): Boolean {
+    if (consumedByVerticalScroll) return false
+    val absX = abs(dx)
+    val absY = abs(dy)
+    return absX > thresholdPx && absX > absY * 1.5f
+}
 
 internal fun readerSpreadStart(page: Int, dual: Boolean, coverAlone: Boolean): Int {
     if (!dual || (coverAlone && page == 1)) return page

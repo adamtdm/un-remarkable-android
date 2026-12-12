@@ -5,9 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import com.unremarkable.android.epub.EpubBook
+import com.unremarkable.android.epub.EpubBook.Companion.readBounded
 import com.unremarkable.core.converter.ConversionProgress
 import com.unremarkable.core.converter.ConverterConfig
 import com.unremarkable.core.converter.PdfImageWriter
@@ -104,9 +108,12 @@ object AndroidDocumentOptimizer {
         onProgress: (ConversionProgress) -> Unit = {}
     ): Int = withContext(Dispatchers.Default) {
         val quality = QualityProfiles.getProfile(config.qualityStop)
-        val maxW = quality.maxWidth.coerceAtMost(config.targetProfile.width)
-        val maxH = quality.maxHeight.coerceAtMost(config.targetProfile.height)
+        val portraitDevW = minOf(config.targetProfile.width, config.targetProfile.height)
+        val portraitDevH = maxOf(config.targetProfile.width, config.targetProfile.height)
+        val maxW = quality.maxWidth.coerceAtMost(portraitDevW)
+        val maxH = quality.maxHeight.coerceAtMost(portraitDevH)
         val jpegQualityInt = (quality.jpegQuality * 100f).toInt().coerceIn(30, 96)
+        val grayscale = config.targetProfile.grayscale
 
         val lower = fileName.lowercase(Locale.US)
         val parentDir = outputPdfFile.parentFile ?: inputFile.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
@@ -125,7 +132,7 @@ object AndroidDocumentOptimizer {
                         val renderW = if (config.splitSpreads) maxW * 2 else maxW
                         val bmp = pdf.renderPage(i, renderW, maxH)
                         try {
-                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, jpegWorkDir, jpegFiles)
+                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, grayscale, jpegWorkDir, jpegFiles)
                         } finally {
                             if (!bmp.isRecycled) bmp.recycle()
                         }
@@ -136,9 +143,30 @@ object AndroidDocumentOptimizer {
                 val bmp = decodeSampledBitmapFile(inputFile, maxW * 2, maxH * 2)
                     ?: throw IllegalArgumentException("Unsupported image format")
                 try {
-                    appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, jpegWorkDir, jpegFiles)
+                    appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, grayscale, jpegWorkDir, jpegFiles)
                 } finally {
                     if (!bmp.isRecycled) bmp.recycle()
+                }
+            } else if (lower.endsWith(".epub")) {
+                // Image-based / fixed-layout EPUB in OPF spine order (matches Mac Converter.swift)
+                ZipFile(inputFile).use { zip ->
+                    val imagePaths = EpubBook.imagePages(zip)
+                    if (imagePaths.isEmpty()) {
+                        throw IllegalArgumentException(
+                            "No page images found (only image-based EPUBs can be converted)"
+                        )
+                    }
+                    val total = imagePaths.size
+                    for ((idx, path) in imagePaths.withIndex()) {
+                        onProgress(ConversionProgress(idx + 1, total, "Optimizing page ${idx + 1} of $total..."))
+                        val raw = zip.readBounded(path, 32 * 1024 * 1024) ?: continue
+                        val bmp = decodeSampledBitmap(raw, maxW * 2, maxH * 2) ?: continue
+                        try {
+                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, grayscale, jpegWorkDir, jpegFiles)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    }
                 }
             } else {
                 // CBZ / ZIP comic archive
@@ -163,7 +191,7 @@ object AndroidDocumentOptimizer {
                         val raw = zip.getInputStream(entry).use { it.readBytes() }
                         val bmp = decodeSampledBitmap(raw, maxW * 2, maxH * 2) ?: continue
                         try {
-                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, jpegWorkDir, jpegFiles)
+                            appendProcessedBitmap(bmp, config, maxW, maxH, jpegQualityInt, grayscale, jpegWorkDir, jpegFiles)
                         } finally {
                             if (!bmp.isRecycled) bmp.recycle()
                         }
@@ -191,6 +219,7 @@ object AndroidDocumentOptimizer {
         maxW: Int,
         maxH: Int,
         jpegQuality: Int,
+        grayscale: Boolean,
         workDir: File,
         out: MutableList<Pair<File, Pair<Int, Int>>>
     ) {
@@ -201,14 +230,14 @@ object AndroidDocumentOptimizer {
             val ordered = if (config.mangaOrder) listOf(right, left) else listOf(left, right)
             try {
                 for (half in ordered) {
-                    out.add(scaleAndCompressToFile(half, maxW, maxH, jpegQuality, workDir, out.size))
+                    out.add(scaleAndCompressToFile(half, maxW, maxH, jpegQuality, grayscale, workDir, out.size))
                 }
             } finally {
                 if (left !== source && !left.isRecycled) left.recycle()
                 if (right !== source && !right.isRecycled) right.recycle()
             }
         } else {
-            out.add(scaleAndCompressToFile(source, maxW, maxH, jpegQuality, workDir, out.size))
+            out.add(scaleAndCompressToFile(source, maxW, maxH, jpegQuality, grayscale, workDir, out.size))
         }
     }
 
@@ -217,10 +246,14 @@ object AndroidDocumentOptimizer {
         maxW: Int,
         maxH: Int,
         jpegQuality: Int,
+        grayscale: Boolean,
         workDir: File,
         pageIdx: Int
     ): Pair<File, Pair<Int, Int>> {
-        val scale = minOf(maxW.toFloat() / src.width, maxH.toFloat() / src.height, 1.0f)
+        val isLandscape = src.width > src.height
+        val targetW = if (isLandscape) maxH else maxW
+        val targetH = if (isLandscape) maxW else maxH
+        val scale = minOf(targetW.toFloat() / src.width, targetH.toFloat() / src.height, 1.0f)
         val dstW = (src.width * scale).toInt().coerceAtLeast(1)
         val dstH = (src.height * scale).toInt().coerceAtLeast(1)
 
@@ -230,7 +263,11 @@ object AndroidDocumentOptimizer {
         try {
             val canvas = Canvas(target)
             canvas.drawColor(Color.WHITE)
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                if (grayscale) {
+                    colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+                }
+            }
             canvas.drawBitmap(
                 src,
                 null,

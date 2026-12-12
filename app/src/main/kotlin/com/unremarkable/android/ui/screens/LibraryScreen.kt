@@ -122,6 +122,7 @@ fun LibraryScreen(
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
+    onExportFolder: ((DocumentItem) -> Unit)? = null,
     onOpenSettings: () -> Unit = {},
     onOpenMeetingRecorder: () -> Unit = {},
     onPairAccount: () -> Unit = {},
@@ -1312,10 +1313,18 @@ fun LibraryScreen(
                 )
 
                 if (!doc.isFolder) {
+                    val heavy = doc.needsOptimization(cachedDocumentSizeBytes(doc, blobStore))
                     ListItem(
                         headlineContent = { Text("Optimize for reMarkable") },
+                        supportingContent = if (heavy) {
+                            { Text("Needs optimisation (>30 MB or >150 pages)") }
+                        } else null,
                         leadingContent = {
-                            Icon(Icons.Default.FlashOn, contentDescription = null)
+                            Icon(
+                                Icons.Default.FlashOn,
+                                contentDescription = null,
+                                tint = if (heavy) StatusWarning else LocalContentColor.current
+                            )
                         },
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
@@ -1326,6 +1335,20 @@ fun LibraryScreen(
                                 } else {
                                     onOpenConverter()
                                 }
+                            }
+                    )
+                } else if (onExportFolder != null) {
+                    ListItem(
+                        headlineContent = { Text("Export Folder as ZIP") },
+                        supportingContent = { Text("Annotated PDFs and cached originals") },
+                        leadingContent = {
+                            Icon(Icons.Default.Share, contentDescription = null)
+                        },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                contextMenuDoc = null
+                                onExportFolder(doc)
                             }
                     )
                 }
@@ -1948,6 +1971,19 @@ fun DocumentCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    if (document.needsOptimization(cachedDocumentSizeBytes(document, blobStore))) {
+                        Surface(
+                            color = StatusWarning.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "Needs optimisation",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusWarning,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                     if (document.localOnly) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -2093,6 +2129,24 @@ fun DocumentGridCard(
                     }
                 }
 
+                if (document.needsOptimization(cachedDocumentSizeBytes(document, blobStore))) {
+                    Surface(
+                        color = StatusWarning.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 6.dp, bottom = if (progress > 0f) 9.dp else 6.dp)
+                    ) {
+                        Text(
+                            text = "Optimize",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF18181B),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
                 if (progress > 0f) {
                     LinearProgressIndicator(
                         progress = { progress },
@@ -2154,6 +2208,17 @@ fun DocumentGridCard(
             }
         }
     }
+}
+
+private fun cachedDocumentSizeBytes(doc: DocumentItem, blobStore: BlobStore?): Long {
+    if (doc.sizeBytes > 0L || blobStore == null || doc.isFolder) return doc.sizeBytes
+    val payloadHash = doc.subfiles.entries.firstOrNull {
+        it.key.endsWith(".pdf", ignoreCase = true) || it.key.endsWith(".epub", ignoreCase = true)
+    }?.value ?: return 0L
+    return runCatching {
+        val f = blobStore.getBlobFile(payloadHash)
+        if (f.exists()) f.length() else 0L
+    }.getOrDefault(0L)
 }
 
 private fun formatRelativeDate(epochMs: Long): String {

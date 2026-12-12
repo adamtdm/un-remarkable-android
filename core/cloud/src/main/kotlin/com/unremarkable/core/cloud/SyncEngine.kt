@@ -182,13 +182,22 @@ class SyncEngine(
                                                 cachedContent?.let { String(it, StandardCharsets.UTF_8) }
                                             )
                                             if (meta.lastOpenedPage > 0) {
-                                                prev.copy(lastOpenedPage = meta.lastOpenedPage)
+                                                prev.copy(
+                                                    lastOpenedPage = meta.lastOpenedPage,
+                                                    sizeBytes = if (prev.sizeBytes > 0L) prev.sizeBytes else docEntry.size
+                                                )
+                                            } else if (prev.sizeBytes == 0L && docEntry.size > 0L) {
+                                                prev.copy(sizeBytes = docEntry.size)
                                             } else {
                                                 prev
                                             }
+                                        } else if (prev.sizeBytes == 0L && docEntry.size > 0L) {
+                                            prev.copy(sizeBytes = docEntry.size)
                                         } else {
                                             prev
                                         }
+                                    } else if (prev.sizeBytes == 0L && docEntry.size > 0L) {
+                                        prev.copy(sizeBytes = docEntry.size)
                                     } else {
                                         prev
                                     }
@@ -252,6 +261,7 @@ class SyncEngine(
 
         val metadata = DocumentMetadata.parseFromRaw(metadataJson, contentJson)
         val subfileMap = subfiles.associate { it.docId to it.hash }
+        val totalSizeBytes = subfiles.sumOf { it.size.coerceAtLeast(0L) }
 
         return DocumentItem(
             id = docId,
@@ -268,7 +278,8 @@ class SyncEngine(
             subfiles = subfileMap,
             pages = metadata.pages,
             localOnly = false,
-            lastOpenedPage = metadata.lastOpenedPage
+            lastOpenedPage = metadata.lastOpenedPage,
+            sizeBytes = totalSizeBytes
         )
     }
 
