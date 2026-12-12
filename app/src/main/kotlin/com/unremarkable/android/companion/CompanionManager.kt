@@ -65,7 +65,8 @@ class CompanionManager(
     private val store: CompanionConfigStore,
     private val cache: CompanionCache,
     private val taskRepository: TaskRepository,
-    private val notebookFallback: TasksNotebookFallback? = null
+    /** Set by the UI once the Tasks notebook editor exists; read on every backend selection. */
+    @Volatile var notebookFallback: TasksNotebookFallback? = null
 ) {
     private val mutex = Mutex()
     @Volatile

@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuOpen
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.ViewSidebar
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -96,6 +97,7 @@ fun AdaptiveScaffold(
     onSyncNow: () -> Unit,
     onPairAccount: () -> Unit = {},
     onQuickCapture: () -> Unit,
+    onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
@@ -149,6 +151,7 @@ fun AdaptiveScaffold(
     companionShowAsk: Boolean = false,
     onAskCompanion: (suspend (String) -> Result<CompanionAskResponse>)? = null,
     companionStatusSummary: String? = null,
+    onEditPageText: (suspend (docId: String, pageIndex: Int, markdown: String) -> DocumentItem?)? = null,
     modifier: Modifier = Modifier
 ) {
     val configuration = LocalConfiguration.current
@@ -316,6 +319,7 @@ fun AdaptiveScaffold(
                             }
                         },
                         onOpenMeetingRecorder = onOpenMeetingRecorder,
+                        onNewTypedNotebook = onNewTypedNotebook,
                         onQuickCapture = onQuickCapture,
                         onOpenWebClipper = onOpenWebClipper,
                         onOpenConverter = onOpenConverter,
@@ -369,6 +373,7 @@ fun AdaptiveScaffold(
                                 onOpenMeetingRecorder = onOpenMeetingRecorder,
                                 onOptimizeCurrentPdf = onOptimizeCurrentPdf,
                                 onPageChanged = onPageChanged,
+                                onEditPageText = onEditPageText,
                                 onBack = { onSelectDocument(null) }
                             )
                         }
@@ -448,6 +453,7 @@ fun AdaptiveScaffold(
                                 onSyncNow = onSyncNow,
                                 onPairAccount = onPairAccount,
                                 onQuickCapture = onQuickCapture,
+                                onNewTypedNotebook = onNewTypedNotebook,
                                 onOpenWebClipper = onOpenWebClipper,
                                 onOpenConverter = onOpenConverter,
                                 onOptimizeDocument = onOptimizeDocument,
@@ -533,6 +539,7 @@ fun AdaptiveScaffold(
                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                         onOptimizeCurrentPdf = onOptimizeCurrentPdf,
                         onPageChanged = onPageChanged,
+                        onEditPageText = onEditPageText,
                         onBack = { onSelectDocument(null) }
                     )
                 } else {
@@ -630,6 +637,7 @@ fun AdaptiveScaffold(
                                         onSyncNow = onSyncNow,
                                         onPairAccount = onPairAccount,
                                         onQuickCapture = onQuickCapture,
+                                        onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenConverter = onOpenConverter,
                                         onOptimizeDocument = onOptimizeDocument,
@@ -700,6 +708,7 @@ fun AdaptiveScaffold(
                                         },
                                         onSyncNow = onSyncNow,
                                         onQuickCapture = onQuickCapture,
+                                        onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenConverter = onOpenConverter,
                                         onOptimizeDocument = onOptimizeDocument,
@@ -724,6 +733,7 @@ fun AdaptiveScaffold(
                                         openTaskCount = openTaskCount,
                                         availableUpdateVersion = availableUpdateVersion,
                                         onQuickCapture = onQuickCapture,
+                                        onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                                         onOpenConverter = onOpenConverter,
@@ -815,6 +825,7 @@ private fun FoldableSideMenu(
     onPinnedClick: () -> Unit,
     onOpenMeetingRecorder: () -> Unit,
     onQuickCapture: () -> Unit,
+    onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onSyncNow: () -> Unit,
@@ -970,6 +981,14 @@ private fun FoldableSideMenu(
             )
 
             // 4. Creation & Capture Actions
+            SideMenuItem(
+                icon = Icons.AutoMirrored.Filled.NoteAdd,
+                label = "New Notebook",
+                selected = false,
+                expandAlpha = expandAlpha,
+                onClick = onNewTypedNotebook
+            )
+
             SideMenuItem(
                 icon = Icons.Default.Mic,
                 label = "Record Meeting",

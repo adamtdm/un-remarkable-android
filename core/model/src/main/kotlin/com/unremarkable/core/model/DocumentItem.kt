@@ -24,7 +24,10 @@ data class DocumentItem(
     val subfiles: Map<String, String> = emptyMap(),
     val pages: List<PageRef> = emptyList(),
     val localOnly: Boolean = false,
-    val lastOpenedPage: Int = 0
+    val lastOpenedPage: Int = 0,
+    val authoredHere: Boolean = false,
+    val notebookEdits: List<NotebookEdit> = emptyList(),
+    val pendingNotebookHash: String? = null
 ) {
     val isDemoSeed: Boolean
         get() = id.startsWith(DEMO_SEED_ID_PREFIX)

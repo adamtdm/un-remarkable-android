@@ -31,10 +31,15 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.unremarkable.android.audio.MeetingNotebookGenerator
 import com.unremarkable.android.audio.MeetingRecorderEngine
+import com.unremarkable.android.audio.MeetingSubmissionPayload
+import com.unremarkable.android.audio.MeetingSubmitOutcome
+import com.unremarkable.android.audio.MeetingTranscriptLine
+import com.unremarkable.android.audio.PendingMeetingNotebook
 import com.unremarkable.android.storage.PersistentDocumentRepository
 import com.unremarkable.android.ui.theme.Zinc800
 import com.unremarkable.android.ui.theme.Zinc900
 import com.unremarkable.core.cloud.BlobStore
+import com.unremarkable.core.cloud.SyncEngine
 import com.unremarkable.core.model.DocumentItem
 import kotlinx.coroutines.launch
 import java.io.File
@@ -45,25 +50,32 @@ import java.util.*
 fun MeetingRecorderDialog(
     repository: PersistentDocumentRepository,
     blobStore: BlobStore,
+    syncEngine: SyncEngine? = null,
+    directCompanionSubmit: (suspend (MeetingSubmissionPayload) -> Boolean)? = null,
     onNotebookCreated: (DocumentItem) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
+    val stableMeetingId = remember { UUID.randomUUID().toString().lowercase(Locale.US) }
     val defaultTitle = remember {
         val dateStr = SimpleDateFormat("EEEE, MMM d • h:mm a", Locale.US).format(Date())
         "Meeting - $dateStr"
     }
     var meetingTitle by remember { mutableStateOf(defaultTitle) }
+    var attendeesInput by remember { mutableStateOf("") }
     var userAgenda by remember { mutableStateOf("") }
 
     // Live Recording Engine State
     val engine = remember { MeetingRecorderEngine(context) }
     var isRecording by remember { mutableStateOf(false) }
     var durationSeconds by remember { mutableLongStateOf(0L) }
+    var startedAtMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var endedAtMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var rmsVolume by remember { mutableFloatStateOf(0.1f) }
     var accumulatedTranscript by remember { mutableStateOf("") }
+    var recordedSegments by remember { mutableStateOf<List<MeetingTranscriptLine>>(emptyList()) }
     var livePartialText by remember { mutableStateOf("") }
     var recordedAudioFile by remember { mutableStateOf<File?>(null) }
     var isCreatingNotebook by remember { mutableStateOf(false) }
@@ -80,6 +92,7 @@ fun MeetingRecorderDialog(
     ) { isGranted ->
         hasMicPermission = isGranted
         if (isGranted) {
+            startedAtMs = System.currentTimeMillis()
             isRecording = true
             engine.startRecording(meetingTitle)
         } else {
@@ -386,6 +399,7 @@ fun MeetingRecorderDialog(
                             Button(
                                 onClick = {
                                     if (hasMicPermission) {
+                                        startedAtMs = System.currentTimeMillis()
                                         isRecording = true
                                         engine.startRecording(meetingTitle)
                                     } else {
@@ -406,6 +420,9 @@ fun MeetingRecorderDialog(
                                     isRecording = false
                                     recordedAudioFile = result.audioFile
                                     accumulatedTranscript = result.transcript
+                                    recordedSegments = result.transcriptLines
+                                    startedAtMs = result.startedAtMs
+                                    endedAtMs = result.endedAtMs
                                 },
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF4444)),
                                 modifier = Modifier.fillMaxWidth()
@@ -420,19 +437,117 @@ fun MeetingRecorderDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Agenda / Personal Notes Input (Included on Page 1)
+                // Optional Attendees Input (used by UNREMARKABLE-MEETING v1 header)
+                OutlinedTextField(
+                    value = attendeesInput,
+                    onValueChange = { attendeesInput = it },
+                    label = { Text("Attendees (optional, comma-separated)") },
+                    placeholder = { Text("e.g. Alice, Bob") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Agenda / Personal Notes Input
                 OutlinedTextField(
                     value = userAgenda,
                     onValueChange = { userAgenda = it },
-                    label = { Text("Agenda / My Meeting Notes (Included on Page 1)") },
+                    label = { Text("Agenda / My Meeting Notes") },
                     placeholder = { Text("e.g. Key decisions, action items, and personal notes") },
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
 
-                // Create Notebook Action
-                Button(
+                // Default Handoff Action: Send for AI notes (Companion API or pending-meeting typed notebook)
+                if (syncEngine != null) {
+                    Button(
+                        onClick = {
+                            coroutineScope.launch {
+                                isCreatingNotebook = true
+                                try {
+                                    if (isRecording) {
+                                        val res = engine.stopRecording()
+                                        isRecording = false
+                                        recordedAudioFile = res.audioFile
+                                        accumulatedTranscript = res.transcript
+                                        recordedSegments = res.transcriptLines
+                                        startedAtMs = res.startedAtMs
+                                        endedAtMs = res.endedAtMs
+                                    } else if (endedAtMs < startedAtMs) {
+                                        endedAtMs = System.currentTimeMillis()
+                                    }
+
+                                    val segments = recordedSegments.ifEmpty {
+                                        PendingMeetingNotebook.parseTranscriptText(accumulatedTranscript)
+                                    }
+                                    val attendees = attendeesInput
+                                        .split(",")
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                    val payload = MeetingSubmissionPayload(
+                                        id = stableMeetingId,
+                                        title = meetingTitle.ifBlank { defaultTitle },
+                                        startedAtMs = startedAtMs,
+                                        endedAtMs = endedAtMs.coerceAtLeast(startedAtMs),
+                                        attendees = attendees,
+                                        notes = userAgenda,
+                                        transcript = segments
+                                    )
+
+                                    when (
+                                        val outcome = PendingMeetingNotebook.submitMeeting(
+                                            payload = payload,
+                                            syncEngine = syncEngine,
+                                            repository = repository,
+                                            directCompanionSubmit = directCompanionSubmit
+                                        )
+                                    ) {
+                                        is MeetingSubmitOutcome.SentToCompanion -> {
+                                            Toast.makeText(
+                                                context,
+                                                "Sent meeting for AI notes",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            onDismiss()
+                                        }
+                                        is MeetingSubmitOutcome.SavedPendingNotebook -> {
+                                            Toast.makeText(
+                                                context,
+                                                "Queued \"${outcome.document.visibleName}\" in Meeting Notes for AI notes",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            onNotebookCreated(outcome.document)
+                                            onDismiss()
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "Submission error: ${e.message}", Toast.LENGTH_LONG).show()
+                                } finally {
+                                    isCreatingNotebook = false
+                                }
+                            }
+                        },
+                        enabled = !isCreatingNotebook,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isCreatingNotebook) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = MaterialTheme.colorScheme.onPrimary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Sending for AI Notes...")
+                        } else {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Send for AI notes")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                // Alternative Action: Save transcript as PDF
+                OutlinedButton(
                     onClick = {
                         coroutineScope.launch {
                             isCreatingNotebook = true
@@ -442,6 +557,9 @@ fun MeetingRecorderDialog(
                                     isRecording = false
                                     recordedAudioFile = res.audioFile
                                     accumulatedTranscript = res.transcript
+                                    recordedSegments = res.transcriptLines
+                                    startedAtMs = res.startedAtMs
+                                    endedAtMs = res.endedAtMs
                                 }
 
                                 val notebook = MeetingNotebookGenerator.generateMeetingNotebook(
@@ -467,15 +585,9 @@ fun MeetingRecorderDialog(
                     enabled = !isCreatingNotebook,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    if (isCreatingNotebook) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = MaterialTheme.colorScheme.onPrimary)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Generating Multi-Page Notebook...")
-                    } else {
-                        Icon(Icons.Default.AutoStories, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Create Meeting Notebook (Notes on p.1 • Transcript on p.2)")
-                    }
+                    Icon(Icons.Default.PictureAsPdf, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Save transcript as PDF")
                 }
             }
         }
