@@ -44,12 +44,14 @@ import com.unremarkable.android.storage.PersistentDocumentRepository
 import com.unremarkable.android.storage.TaskExtractor
 import com.unremarkable.android.storage.TaskItem
 import com.unremarkable.android.storage.TaskRepository
+import com.unremarkable.android.storage.TasksNotebookEditor
 import com.unremarkable.android.storage.TestDataSeeder
 import com.unremarkable.android.storage.ThemeMode
 import com.unremarkable.android.ui.components.AdaptiveScaffold
 import com.unremarkable.android.ui.components.ConverterSheet
 import com.unremarkable.android.ui.components.FOLDABLE_BREAKPOINT_DP
 import com.unremarkable.android.ui.components.MeetingRecorderDialog
+import com.unremarkable.android.ui.components.NewTypedNotebookDialog
 import com.unremarkable.android.ui.components.QuickCaptureDialog
 import com.unremarkable.android.ui.components.WebClipperSheet
 import com.unremarkable.android.ui.screens.ColumnRulesWorkspace
@@ -91,6 +93,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var annotationStore: AnnotationStore
     private lateinit var cloudClient: RMCloudClient
     private lateinit var syncEngine: SyncEngine
+    private lateinit var tasksNotebookEditor: TasksNotebookEditor
     private var onImmediateSyncAction: (() -> Unit)? = null
 
     private var pendingShareIntent by mutableStateOf<Intent?>(null)
@@ -107,6 +110,7 @@ class MainActivity : ComponentActivity() {
         annotationStore = AnnotationStore(File(filesDir, "annotations"))
         cloudClient = RMCloudClient(auth = authManager)
         syncEngine = SyncEngine(client = cloudClient, blobStore = blobStore, repository = repository)
+        tasksNotebookEditor = TasksNotebookEditor(syncEngine = syncEngine, repository = repository, blobStore = blobStore)
 
         if (savedInstanceState == null) {
             pendingShareIntent = intent
@@ -383,6 +387,10 @@ class MainActivity : ComponentActivity() {
                 var showQuickCapture by remember { mutableStateOf(false) }
                 var quickCaptureInitialText by remember { mutableStateOf("") }
                 var quickCaptureInitialIsTask by remember { mutableStateOf(true) }
+                var showNewTypedNotebook by remember { mutableStateOf(false) }
+                var newNotebookInitialTitle by remember { mutableStateOf("") }
+                var newNotebookInitialMarkdown by remember { mutableStateOf("") }
+                var isCreatingTypedNotebook by remember { mutableStateOf(false) }
                 var showWebClipper by remember { mutableStateOf(false) }
                 var webClipUrl by remember { mutableStateOf("") }
                 var webClipTitle by remember { mutableStateOf("") }
@@ -535,18 +543,41 @@ class MainActivity : ComponentActivity() {
                         intent = incoming,
                         onFilesReceived = { uris ->
                             showOnboarding = false
-                            converterSourceFile = null
                             val firstUri = uris.first()
-                            converterUri = firstUri
-                            converterFileName = queryFileName(firstUri) ?: "Shared Document.pdf"
-                            pendingShareUris = uris.drop(1)
-                            showConverterSheet = true
-                            if (uris.size > 1) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Queued ${uris.size} shared files for optimization",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                            val firstName = queryFileName(firstUri).orEmpty()
+                            val isMarkdown = uris.size == 1 && (
+                                firstName.endsWith(".md", ignoreCase = true) ||
+                                    firstName.endsWith(".markdown", ignoreCase = true) ||
+                                    incoming.type.equals("text/markdown", ignoreCase = true) ||
+                                    incoming.type.equals("text/x-markdown", ignoreCase = true)
+                                )
+                            if (isMarkdown) {
+                                lifecycleScope.launch {
+                                    val mdText = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            contentResolver.openInputStream(firstUri)?.use { it.readBytes().decodeToString() }
+                                        }.getOrNull().orEmpty()
+                                    }
+                                    newNotebookInitialTitle = firstName
+                                        .removeSuffix(".markdown")
+                                        .removeSuffix(".md")
+                                        .ifBlank { "Imported Markdown" }
+                                    newNotebookInitialMarkdown = mdText
+                                    showNewTypedNotebook = true
+                                }
+                            } else {
+                                converterSourceFile = null
+                                converterUri = firstUri
+                                converterFileName = firstName.ifBlank { "Shared Document.pdf" }
+                                pendingShareUris = uris.drop(1)
+                                showConverterSheet = true
+                                if (uris.size > 1) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Queued ${uris.size} shared files for optimization",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             }
                         },
                         onWebUrlReceived = { url, title ->
@@ -697,6 +728,64 @@ class MainActivity : ComponentActivity() {
                                 quickCaptureInitialText = ""
                                 quickCaptureInitialIsTask = true
                                 showQuickCapture = true
+                            }
+                            val openNewTypedNotebookAction: () -> Unit = {
+                                newNotebookInitialTitle = ""
+                                newNotebookInitialMarkdown = ""
+                                showNewTypedNotebook = true
+                            }
+                            val addTaskAction: (String) -> Unit = { text ->
+                                taskRepository.addQuickTask(text)
+                                tasks = taskRepository.getAllTasks()
+                                lifecycleScope.launch {
+                                    if (tasksNotebookEditor.append(text)) {
+                                        documents = repository.getAllDocuments()
+                                        syncGeneration = repository.getLocalGeneration()
+                                    }
+                                }
+                            }
+                            val toggleTaskAction: (TaskItem, Boolean) -> Unit = { item, completed ->
+                                taskRepository.setTaskCompleted(item.id, completed)
+                                tasks = taskRepository.getAllTasks()
+                                if (completed) {
+                                    lifecycleScope.launch {
+                                        if (tasksNotebookEditor.tick(item.text)) {
+                                            documents = repository.getAllDocuments()
+                                            syncGeneration = repository.getLocalGeneration()
+                                        }
+                                    }
+                                }
+                            }
+                            val markAllTasksCompleteAction: () -> List<TaskItem> = {
+                                val changed = taskRepository.markAllOpenCompleted()
+                                tasks = taskRepository.getAllTasks()
+                                if (changed.isNotEmpty()) {
+                                    lifecycleScope.launch {
+                                        var updatedAny = false
+                                        for (item in changed) {
+                                            if (tasksNotebookEditor.tick(item.text)) {
+                                                updatedAny = true
+                                            }
+                                        }
+                                        if (updatedAny) {
+                                            documents = repository.getAllDocuments()
+                                            syncGeneration = repository.getLocalGeneration()
+                                        }
+                                    }
+                                }
+                                changed
+                            }
+                            val editPageTextAction: suspend (String, Int, String) -> DocumentItem? = { docId, pageIdx, md ->
+                                val updated = syncEngine.replacePageText(docId, pageIdx, md)
+                                if (updated != null) {
+                                    documents = repository.getAllDocuments()
+                                    syncGeneration = repository.getLocalGeneration()
+                                    cacheVersion++
+                                    if (selectedDocument?.id == updated.id) {
+                                        selectedDocument = updated
+                                    }
+                                }
+                                updated
                             }
                             val openWebClipperAction: () -> Unit = {
                                 webClipUrl = ""
@@ -894,6 +983,7 @@ class MainActivity : ComponentActivity() {
                                         onPageChanged = { docId, pageIndex ->
                                             handlePageChanged(docId, pageIndex, immediate = false)
                                         },
+                                        onEditPageText = editPageTextAction,
                                         onBack = {
                                             handlePageChanged(openDoc.id, openDoc.lastOpenedPage, immediate = true)
                                             selectedDocumentInitialPage = null
@@ -933,14 +1023,8 @@ class MainActivity : ComponentActivity() {
                                         onOptimizeDocument = optimizeDocAction,
                                         onOpenSettings = { showSettings = true },
                                         onCheckForUpdate = checkUpdateAction,
-                                        onAddTask = { text ->
-                                            taskRepository.addQuickTask(text)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
-                                        onToggleTask = { item, completed ->
-                                            taskRepository.setTaskCompleted(item.id, completed)
-                                            tasks = taskRepository.getAllTasks()
-                                        },
+                                        onAddTask = addTaskAction,
+                                        onToggleTask = toggleTaskAction,
                                         onDeleteTask = { item ->
                                             taskRepository.deleteTask(item.id)
                                             tasks = taskRepository.getAllTasks()
@@ -949,11 +1033,7 @@ class MainActivity : ComponentActivity() {
                                             taskRepository.restoreTask(item)
                                             tasks = taskRepository.getAllTasks()
                                         },
-                                        onMarkAllTasksComplete = {
-                                            val changed = taskRepository.markAllOpenCompleted()
-                                            tasks = taskRepository.getAllTasks()
-                                            changed
-                                        },
+                                        onMarkAllTasksComplete = markAllTasksCompleteAction,
                                         onRestoreTasks = { restored ->
                                             taskRepository.restoreTasks(restored)
                                             tasks = taskRepository.getAllTasks()
@@ -989,6 +1069,7 @@ class MainActivity : ComponentActivity() {
                                 onSyncNow = { runSync() },
                                 onPairAccount = { showOnboarding = true },
                                 onQuickCapture = openQuickCaptureAction,
+                                onNewTypedNotebook = openNewTypedNotebookAction,
                                 onOpenWebClipper = openWebClipperAction,
                                 onOpenConverter = openConverterAction,
                                 onOptimizeDocument = optimizeDocAction,
@@ -1017,14 +1098,8 @@ class MainActivity : ComponentActivity() {
                                     selectedDocumentInitialPage = pageIdx
                                     selectedDocument = doc
                                 },
-                                onAddTask = { text ->
-                                    taskRepository.addQuickTask(text)
-                                    tasks = taskRepository.getAllTasks()
-                                },
-                                onToggleTask = { item, completed ->
-                                    taskRepository.setTaskCompleted(item.id, completed)
-                                    tasks = taskRepository.getAllTasks()
-                                },
+                                onAddTask = addTaskAction,
+                                onToggleTask = toggleTaskAction,
                                 onDeleteTask = { item ->
                                     taskRepository.deleteTask(item.id)
                                     tasks = taskRepository.getAllTasks()
@@ -1033,11 +1108,7 @@ class MainActivity : ComponentActivity() {
                                     taskRepository.restoreTask(item)
                                     tasks = taskRepository.getAllTasks()
                                 },
-                                onMarkAllTasksComplete = {
-                                    val changed = taskRepository.markAllOpenCompleted()
-                                    tasks = taskRepository.getAllTasks()
-                                    changed
-                                },
+                                onMarkAllTasksComplete = markAllTasksCompleteAction,
                                 onRestoreTasks = { restored ->
                                     taskRepository.restoreTasks(restored)
                                     tasks = taskRepository.getAllTasks()
@@ -1051,6 +1122,7 @@ class MainActivity : ComponentActivity() {
                                 onPageChanged = { docId, pageIndex ->
                                     handlePageChanged(docId, pageIndex, immediate = false)
                                 },
+                                onEditPageText = editPageTextAction,
                                 blobStore = blobStore,
                                 annotationStore = annotationStore,
                                 appSettings = appSettings,
@@ -1306,12 +1378,21 @@ class MainActivity : ComponentActivity() {
                             },
                             onCapture = { text, isTask ->
                                 if (isTask) {
-                                    // Add directly to the central Tasks list instead of cluttering the library with single-task PDFs
                                     val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
                                     for (line in lines) {
                                         taskRepository.addQuickTask(line)
                                     }
                                     tasks = taskRepository.getAllTasks()
+                                    lifecycleScope.launch {
+                                        var syncedAny = false
+                                        for (line in lines) {
+                                            if (tasksNotebookEditor.append(line)) syncedAny = true
+                                        }
+                                        if (syncedAny) {
+                                            documents = repository.getAllDocuments()
+                                            syncGeneration = repository.getLocalGeneration()
+                                        }
+                                    }
                                     Toast.makeText(
                                         this@MainActivity,
                                         if (lines.size > 1) "Added ${lines.size} tasks to Tasks" else "Added to Tasks",
@@ -1319,42 +1400,21 @@ class MainActivity : ComponentActivity() {
                                     ).show()
                                 } else {
                                     lifecycleScope.launch {
-                                        val now = System.currentTimeMillis()
-                                        val pdfBytes = withContext(Dispatchers.Default) {
-                                            AndroidDocumentOptimizer.generateQuickCapturePdf(text, false, now)
-                                        }
-                                        val pdfHash = sha256Hex(pdfBytes)
-                                        withContext(Dispatchers.IO) {
-                                            blobStore.putBlob(pdfHash, pdfBytes)
-                                        }
-                                        val firstLine = text.lineSequence().firstOrNull()?.trim().orEmpty().take(48)
-                                        val docTitle = firstLine.ifBlank { "Quick Note" }
-                                        val docId = UUID.randomUUID().toString()
-                                        val newDoc = DocumentItem(
-                                            id = docId,
-                                            visibleName = docTitle,
-                                            parent = currentFolderId,
-                                            isFolder = false,
-                                            fileType = "pdf",
-                                            pageCount = 1,
-                                            pages = listOf(PageRef("page-0", 0)),
-                                            pinned = false,
-                                            lastModified = now,
-                                            hash = pdfHash,
-                                            subfiles = mapOf("$docId.pdf" to pdfHash),
-                                            tags = listOf("Note"),
-                                            localOnly = true
-                                        )
-                                        repository.upsertDocument(newDoc)
+                                        val updatedDoc = syncEngine.appendQuickNote(text = text)
                                         documents = repository.getAllDocuments()
-                                        selectedDocumentInitialPage = null
-                                        selectedDocument = newDoc
+                                        syncGeneration = repository.getLocalGeneration()
+                                        cacheVersion++
+                                        selectedDocumentInitialPage = 0
+                                        selectedDocument = updatedDoc
                                         Toast.makeText(
                                             this@MainActivity,
-                                            if (authManager.isAuthenticated) "Saved & syncing to reMarkable..." else "Saved to library",
+                                            if (!updatedDoc.localOnly) {
+                                                "Appended to Quick Notes & synced"
+                                            } else {
+                                                "Saved to Quick Notes (will sync when online)"
+                                            },
                                             Toast.LENGTH_SHORT
                                         ).show()
-                                        runSync(silentIfUnauthenticated = true)
                                     }
                                 }
                             }
@@ -1462,15 +1522,82 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    if (showNewTypedNotebook) {
+                        val folders = remember(documents) {
+                            documents
+                                .filter { it.isFolder && !it.deleted && it.parent != "trash" }
+                                .sortedBy { it.visibleName.lowercase(java.util.Locale.US) }
+                        }
+                        NewTypedNotebookDialog(
+                            folders = folders,
+                            initialFolderId = currentFolderId,
+                            initialTitle = newNotebookInitialTitle,
+                            initialMarkdown = newNotebookInitialMarkdown,
+                            isSaving = isCreatingTypedNotebook,
+                            onDismiss = {
+                                if (!isCreatingTypedNotebook) {
+                                    showNewTypedNotebook = false
+                                    newNotebookInitialTitle = ""
+                                    newNotebookInitialMarkdown = ""
+                                }
+                            },
+                            onCreate = { title, folderId, markdown ->
+                                lifecycleScope.launch {
+                                    isCreatingTypedNotebook = true
+                                    try {
+                                        val created = syncEngine.createTypedNotebook(
+                                            title = title,
+                                            markdown = markdown,
+                                            parentId = folderId
+                                        )
+                                        documents = repository.getAllDocuments()
+                                        syncGeneration = repository.getLocalGeneration()
+                                        cacheVersion++
+                                        currentFolderId = folderId
+                                        selectedDocumentInitialPage = 0
+                                        selectedDocument = created
+                                        showNewTypedNotebook = false
+                                        newNotebookInitialTitle = ""
+                                        newNotebookInitialMarkdown = ""
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (!created.localOnly) {
+                                                "Created \"${created.visibleName}\" & synced"
+                                            } else {
+                                                "Created \"${created.visibleName}\" (will sync when online)"
+                                            },
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Could not create notebook: ${e.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    } finally {
+                                        isCreatingTypedNotebook = false
+                                    }
+                                }
+                            }
+                        )
+                    }
+
                     if (showMeetingRecorder) {
                         MeetingRecorderDialog(
                             repository = repository,
                             blobStore = blobStore,
+                            syncEngine = syncEngine,
+                            // Single call site for direct companion submission when CompanionClient.submitMeeting is wired.
+                            directCompanionSubmit = null,
                             onNotebookCreated = { notebook ->
                                 documents = repository.getAllDocuments()
+                                syncGeneration = repository.getLocalGeneration()
+                                cacheVersion++
                                 currentFolderId = notebook.parent
                                 selectedDocument = notebook
-                                runSync(silentIfUnauthenticated = true)
+                                if (notebook.localOnly) {
+                                    runSync(silentIfUnauthenticated = true)
+                                }
                             },
                             onDismiss = { showMeetingRecorder = false }
                         )

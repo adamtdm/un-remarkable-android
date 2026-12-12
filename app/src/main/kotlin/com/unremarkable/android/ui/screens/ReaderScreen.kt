@@ -75,9 +75,11 @@ import com.unremarkable.android.ui.theme.Zinc800
 import com.unremarkable.android.ui.theme.Zinc900
 import com.unremarkable.core.cloud.BlobStore
 import com.unremarkable.core.cloud.RMCloudClient
+import com.unremarkable.core.cloud.TypedNotebook
 import com.unremarkable.core.model.DocumentItem
 import com.unremarkable.core.render.Highlight
 import com.unremarkable.core.render.RmBinaryParser
+import com.unremarkable.core.render.TypedTextMarkdown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -112,6 +114,7 @@ fun ReaderScreen(
     onOpenMeetingRecorder: () -> Unit = {},
     onOptimizeCurrentPdf: ((File, String) -> Unit)? = null,
     onPageChanged: ((docId: String, pageIndex: Int) -> Unit)? = null,
+    onEditPageText: (suspend (docId: String, pageIndex: Int, markdown: String) -> DocumentItem?)? = null,
     initialPageOverride: Int? = null,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
@@ -286,6 +289,34 @@ fun ReaderScreen(
     }
     var loadError by remember(document.id) { mutableStateOf<String?>(null) }
     var retryToken by remember { mutableIntStateOf(0) }
+    var showEditPageTextDialog by remember { mutableStateOf(false) }
+    var editPageInitialMarkdown by remember { mutableStateOf("") }
+    var isSavingPageText by remember { mutableStateOf(false) }
+    val canEditTypedText = remember(document, pdfHash, epubHash, onEditPageText) {
+        onEditPageText != null && pdfHash == null && epubHash == null && TypedNotebook.canReplaceText(document)
+    }
+
+    fun openEditCurrentPageText() {
+        val pageIdx = (currentPage - 1).coerceAtLeast(0)
+        coroutineScope.launch {
+            val initialMd = withContext(Dispatchers.IO) {
+                val hash = DocumentExporter.resolveRmBlobHash(document, pageIdx)
+                val bytes = if (!hash.isNullOrBlank() && blobStore != null) {
+                    blobStore.getBlob(hash) ?: run {
+                        val key = document.subfiles.entries.firstOrNull { it.value == hash }?.key.orEmpty()
+                        if (cloudClient != null) {
+                            runCatching {
+                                cloudClient.getBlob(hash, key).also { blobStore.putBlob(hash, it) }
+                            }.getOrNull()
+                        } else null
+                    }
+                } else null
+                bytes?.let { RmBinaryParser.parse(it) }?.let { TypedTextMarkdown.toMarkdown(it) }.orEmpty()
+            }
+            editPageInitialMarkdown = initialMd
+            showEditPageTextDialog = true
+        }
+    }
 
     var renderedSpread by remember(document.id) {
         mutableStateOf(RenderedSpread(document.id, 1, null, null, null))
@@ -495,7 +526,7 @@ fun ReaderScreen(
     }
 
     // Render active page(s) and prefetch adjacent .rm blobs in background
-    LaunchedEffect(document.id, leftPage, rightPage, pdfRenderer, epubPages, isLoadingFile, isAppDark, userInvertOverride, retryToken, isScrollMode) {
+    LaunchedEffect(document.id, document.subfiles, leftPage, rightPage, pdfRenderer, epubPages, isLoadingFile, isAppDark, userInvertOverride, retryToken, isScrollMode) {
         if (isLoadingFile || isScrollMode) return@LaunchedEffect
         isPageRendering = true
         val nextLeft = loadCompositePage(leftPage)
@@ -951,6 +982,13 @@ fun ReaderScreen(
                             )
                         }
 
+                        // Edit Typed Text (native notebooks)
+                        if (canEditTypedText) {
+                            IconButton(onClick = { openEditCurrentPageText() }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit Page Text")
+                            }
+                        }
+
                         // Stylus / Touch Drawing Toggle
                         IconButton(
                             onClick = {
@@ -1079,6 +1117,16 @@ fun ReaderScreen(
                                             pdfRenderer?.sourceFile?.let { f ->
                                                 onOptimizeCurrentPdf(f, document.visibleName)
                                             }
+                                        }
+                                    )
+                                }
+                                if (canEditTypedText) {
+                                    DropdownMenuItem(
+                                        text = { Text("Edit Page Text") },
+                                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            openEditCurrentPageText()
                                         }
                                     )
                                 }
@@ -1273,6 +1321,41 @@ fun ReaderScreen(
             },
             onDismiss = { showFavoritesShelf = false }
         )
+
+        if (showEditPageTextDialog && onEditPageText != null) {
+            EditPageTextDialog(
+                documentTitle = document.visibleName,
+                pageNumber = currentPage,
+                initialMarkdown = editPageInitialMarkdown,
+                isSaving = isSavingPageText,
+                onDismiss = { if (!isSavingPageText) showEditPageTextDialog = false },
+                onSave = { updatedMarkdown ->
+                    val pageIdx = (currentPage - 1).coerceAtLeast(0)
+                    coroutineScope.launch {
+                        isSavingPageText = true
+                        try {
+                            val updated = onEditPageText(document.id, pageIdx, updatedMarkdown)
+                            if (updated != null) {
+                                retryToken++
+                                showEditPageTextDialog = false
+                                val msg = if (updated.localOnly) {
+                                    "Saved locally (will sync when online)"
+                                } else {
+                                    "Saved & synced to reMarkable"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Could not update page text", Toast.LENGTH_LONG).show()
+                            }
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                        } finally {
+                            isSavingPageText = false
+                        }
+                    }
+                }
+            )
+        }
 
         if (showPageJumpDialog) {
             var pageInput by remember(currentPage) { mutableStateOf(currentPage.toString()) }

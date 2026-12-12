@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.automirrored.filled.ViewSidebar
@@ -119,6 +120,7 @@ fun LibraryScreen(
     onOpenFolder: (String) -> Unit,
     onSyncNow: () -> Unit,
     onQuickCapture: () -> Unit,
+    onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
@@ -1390,8 +1392,22 @@ fun LibraryScreen(
                 )
 
                 ListItem(
+                    headlineContent = { Text("New Typed Notebook / Import .md", fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text("Write a native notebook (--- for pages) or import Markdown") },
+                    leadingContent = {
+                        Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            showCreateMenu = false
+                            onNewTypedNotebook()
+                        }
+                )
+
+                ListItem(
                     headlineContent = { Text("Quick Capture (Task or Note)", fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text("Add to your Tasks list or save an instant note") },
+                    supportingContent = { Text("Add to Tasks or append to your Quick Notes notebook") },
                     leadingContent = {
                         Icon(Icons.Default.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     },
