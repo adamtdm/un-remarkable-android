@@ -46,6 +46,8 @@ import com.unremarkable.android.companion.TasksNotebookFallback
 import com.unremarkable.android.render.AndroidDocumentOptimizer
 import com.unremarkable.android.render.CoverThumbnailCache
 import com.unremarkable.android.render.DocumentExporter
+import com.unremarkable.android.render.OfficeFormats
+import com.unremarkable.android.render.PdfDocumentRenderer
 import com.unremarkable.android.storage.AndroidTokenStorage
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
@@ -1896,7 +1898,8 @@ class MainActivity : ComponentActivity() {
                                         "application/vnd.comicbook+zip",
                                         "application/x-cbz",
                                         "application/zip",
-                                        "image/*"
+                                        "image/*",
+                                        *OfficeFormats.mimeTypes
                                     )
                                 )
                             },
@@ -1912,8 +1915,24 @@ class MainActivity : ComponentActivity() {
                                 lifecycleScope.launch {
                                     isConverting = true
                                     conversionProgress = "Preparing document..."
+                                    val isOffice = OfficeFormats.isOffice(converterFileName)
                                     try {
-                                        val result = if (srcFile != null) {
+                                        val result = if (isOffice) {
+                                            if (!companionManager.state.value.canConvertOffice) {
+                                                throw IllegalStateException(
+                                                    "Word, PowerPoint and Excel files are converted by your container or Mac. " +
+                                                        "Connect to one in Settings, then try again."
+                                                )
+                                            }
+                                            conversionProgress = "Converting on your companion..."
+                                            val input = withContext(Dispatchers.IO) {
+                                                srcFile?.readBytes()
+                                                    ?: contentResolver.openInputStream(srcUri!!)?.use { it.readBytes() }
+                                                    ?: throw IllegalStateException("Couldn't read $converterFileName")
+                                            }
+                                            val pdf = companionManager.convertOfficeToPdf(converterFileName, input).getOrThrow()
+                                            AndroidDocumentOptimizer.OptimizedResult(pdf, countPdfPages(pdf))
+                                        } else if (srcFile != null) {
                                             AndroidDocumentOptimizer.optimizeFile(
                                                 inputFile = srcFile,
                                                 fileName = converterFileName,
@@ -1950,7 +1969,7 @@ class MainActivity : ComponentActivity() {
                                         val docId = UUID.randomUUID().toString()
                                         val convertedDoc = DocumentItem(
                                             id = docId,
-                                            visibleName = "$baseName (${config.targetProfile.id.uppercase()})",
+                                            visibleName = if (isOffice) baseName else "$baseName (${config.targetProfile.id.uppercase()})",
                                             parent = currentFolderId,
                                             isFolder = false,
                                             fileType = "pdf",
@@ -1960,7 +1979,7 @@ class MainActivity : ComponentActivity() {
                                             lastModified = System.currentTimeMillis(),
                                             hash = pdfHash,
                                             subfiles = mapOf("$docId.pdf" to pdfHash),
-                                            tags = listOf("Optimized", config.targetProfile.id),
+                                            tags = if (isOffice) listOf("Office") else listOf("Optimized", config.targetProfile.id),
                                             localOnly = true
                                         )
                                         repository.upsertDocument(convertedDoc)
@@ -1971,7 +1990,8 @@ class MainActivity : ComponentActivity() {
                                         isConverting = false
                                         Toast.makeText(
                                             this@MainActivity,
-                                            "Optimized ${result.pageCount} pages for ${config.targetProfile.displayName}",
+                                            if (isOffice) "Converted $baseName (${result.pageCount} pages)"
+                                            else "Optimized ${result.pageCount} pages for ${config.targetProfile.displayName}",
                                             Toast.LENGTH_LONG
                                         ).show()
                                         advancePendingShareQueue()
@@ -1982,7 +2002,7 @@ class MainActivity : ComponentActivity() {
                                         isConverting = false
                                         Toast.makeText(
                                             this@MainActivity,
-                                            "Optimization failed: ${e.message}",
+                                            "${if (isOffice) "Conversion" else "Optimization"} failed: ${e.message}",
                                             Toast.LENGTH_LONG
                                         ).show()
                                     }
@@ -2033,6 +2053,16 @@ class MainActivity : ComponentActivity() {
             } else {
                 onPlainTextReceived(sharedText)
             }
+        }
+    }
+
+    private suspend fun countPdfPages(pdf: ByteArray): Int = withContext(Dispatchers.IO) {
+        val tmp = File.createTempFile("office_count_", ".pdf", cacheDir)
+        try {
+            tmp.writeBytes(pdf)
+            PdfDocumentRenderer.open(tmp)?.use { it.pageCount }?.coerceAtLeast(1) ?: 1
+        } finally {
+            tmp.delete()
         }
     }
 

@@ -453,4 +453,35 @@ class CompanionClientTest {
             CompanionClient.validate("http://127.0.0.1:8099", "bad\ntoken")
         }
     }
+
+    @Test
+    fun `convertOfficeToPdf uploads with push=false, polls the job and downloads the PDF`() = runTest {
+        val pdf = "%PDF-1.7 fake".toByteArray()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok": true, "job_id": "job-1"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"job_id": "job-1", "status": "processing"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"job_id": "job-1", "status": "done", "error": ""}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(pdf)))
+
+        val out = newClient(token = "secret").convertOfficeToPdf("Minutes.docx", "docx-bytes".toByteArray())
+        assertTrue(out.contentEquals(pdf))
+
+        val upload = server.takeRequest()
+        assertEquals("POST", upload.method)
+        assertEquals("/api/converter/upload", upload.path)
+        assertEquals("Bearer secret", upload.getHeader("Authorization"))
+        val form = upload.body.readUtf8()
+        assertTrue(form.contains("filename=\"Minutes.docx\""))
+        assertTrue(form.contains("name=\"push\"") && form.contains("false"))
+        assertEquals("/api/converter/jobs/job-1", server.takeRequest().path)
+        assertEquals("/api/converter/jobs/job-1", server.takeRequest().path)
+        assertEquals("/api/converter/jobs/job-1/download", server.takeRequest().path)
+    }
+
+    @Test
+    fun `convertOfficeToPdf surfaces the companion's conversion error`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok": true, "job_id": "job-2"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status": "error", "error": "LibreOffice couldn't convert this .pptx file"}"""))
+        val e = assertThrows<CompanionException.HttpError> { newClient().convertOfficeToPdf("Deck.pptx", ByteArray(3)) }
+        assertEquals("LibreOffice couldn't convert this .pptx file", e.userMessage)
+    }
 }

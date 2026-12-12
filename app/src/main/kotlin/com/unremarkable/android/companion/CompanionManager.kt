@@ -58,6 +58,7 @@ data class CompanionUiState(
     val canShowHighlights get() = isConfigured && status?.hasCapability("highlights") == true
     val canUseAsk get() = isConnected && status?.hasCapability("ask") == true
     val canSubmitMeetings get() = isConnected && status?.hasCapability("meetings") == true
+    val canConvertOffice get() = isConnected && status?.hasCapability("office") == true
 }
 
 /** One cache and one writer for the foreground UI and WorkManager. */
@@ -221,6 +222,9 @@ class CompanionManager(
     /** Exposed for the meeting recorder to submit transcripts to the companion. */
     suspend fun submitMeeting(request: SubmitMeetingRequest): Result<SubmitMeetingResponse> =
         call { it.submitMeeting(request) }
+
+    suspend fun convertOfficeToPdf(fileName: String, bytes: ByteArray): Result<ByteArray> =
+        call { it.convertOfficeToPdf(fileName, bytes) }
 
     suspend fun listMeetings(): Result<List<CompanionMeetingListItem>> =
         call { it.listMeetings() }

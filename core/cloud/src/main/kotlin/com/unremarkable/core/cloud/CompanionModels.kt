@@ -283,3 +283,14 @@ data class CompanionHandwritingPageText(
 data class CompanionHandwritingAllResponse(
     val pages: List<CompanionHandwritingPageText> = emptyList()
 )
+
+@Serializable
+data class CompanionConvertStart(
+    @SerialName("job_id") val jobId: String
+)
+
+@Serializable
+data class CompanionConvertJob(
+    val status: String = "",
+    val error: String = ""
+)

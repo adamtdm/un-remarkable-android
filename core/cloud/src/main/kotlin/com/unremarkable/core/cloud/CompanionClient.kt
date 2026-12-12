@@ -3,14 +3,17 @@
 package com.unremarkable.core.cloud
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -77,7 +80,16 @@ class CompanionClient(
         body: String? = null,
         query: Map<String, String> = emptyMap(),
         auth: Boolean = true
-    ): String = withContext(Dispatchers.IO) {
+    ): String = requestBytes(*path, method = method, body = body?.toRequestBody(mediaType), query = query, auth = auth)
+        .decodeToString()
+
+    private suspend fun requestBytes(
+        vararg path: String,
+        method: String = "GET",
+        body: RequestBody? = null,
+        query: Map<String, String> = emptyMap(),
+        auth: Boolean = true
+    ): ByteArray = withContext(Dispatchers.IO) {
         validate(baseUrl, if (auth) token else "")
         val url = baseUrl.trim().toHttpUrlOrNull()!!.newBuilder().addPathSegment("api")
         for (segment in path) {
@@ -89,13 +101,14 @@ class CompanionClient(
         query.forEach { (key, value) -> url.addQueryParameter(key, value) }
         val request = Request.Builder().url(url.build())
             .header("Accept", "application/json")
-            .method(method, body?.toRequestBody(mediaType))
+            .method(method, body)
         if (auth && token.isNotBlank()) request.header("Authorization", "Bearer ${token.trim()}")
 
         try {
             client.newCall(request.build()).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                if (response.isSuccessful) return@withContext raw
+                val bytes = response.body?.bytes() ?: ByteArray(0)
+                if (response.isSuccessful) return@withContext bytes
+                val raw = bytes.decodeToString()
                 val detail = runCatching { json.decodeFromString<CompanionErrorBody>(raw).detail }.getOrNull()
                 throw when (response.code) {
                     401 -> CompanionException.Unauthorized(detail)
@@ -172,6 +185,37 @@ class CompanionClient(
     suspend fun listMeetings(): List<CompanionMeetingListItem> = decode(request("meetings"))
 
     suspend fun getMeeting(meetingId: String): CompanionMeetingDetail = decode(request("meetings", meetingId))
+
+    /**
+     * Word/PowerPoint/Excel/OpenDocument to PDF on the companion (capability "office").
+     * The companion keeps the PDF to itself (push=false); the caller delivers it.
+     */
+    suspend fun convertOfficeToPdf(
+        fileName: String,
+        bytes: ByteArray,
+        pollMs: Long = 1_500,
+        timeoutMs: Long = 300_000
+    ): ByteArray {
+        val form = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, bytes.toRequestBody("application/octet-stream".toMediaType()))
+            .addFormDataPart("push", "false")
+            .build()
+        val start = decode<CompanionConvertStart>(
+            requestBytes("converter", "upload", method = "POST", body = form).decodeToString()
+        )
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val job = decode<CompanionConvertJob>(request("converter", "jobs", start.jobId))
+            when (job.status) {
+                "done" -> return requestBytes("converter", "jobs", start.jobId, "download")
+                "error" -> throw CompanionException.HttpError(500, job.error.ifBlank { "Conversion failed on companion" })
+            }
+            if (System.currentTimeMillis() > deadline) {
+                throw CompanionException.HttpError(504, "Companion took too long converting $fileName")
+            }
+            delay(pollMs)
+        }
+    }
 
     suspend fun convertHandwritingPage(
         docId: String, pageIndex: Int, language: String? = null
