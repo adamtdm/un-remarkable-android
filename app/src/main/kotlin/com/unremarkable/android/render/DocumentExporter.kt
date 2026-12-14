@@ -20,9 +20,12 @@ import com.unremarkable.core.render.RmPalette
 import com.unremarkable.core.render.ToolType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 object DocumentExporter {
 
@@ -32,14 +35,12 @@ object DocumentExporter {
         totalPages: Int,
         pdfRenderer: PdfDocumentRenderer?,
         blobStore: BlobStore?,
-        annotationStore: AnnotationStore?
+        annotationStore: AnnotationStore?,
+        saveToPublicDownloads: Boolean = true
     ): File = withContext(Dispatchers.Default) {
         val pdfDoc = PdfDocument()
 
-        val safeTitle = document.visibleName
-            .filter { it.isLetterOrDigit() || it == ' ' || it == '_' || it == '-' }
-            .trim()
-            .ifBlank { "Notebook" }
+        val safeTitle = sanitizeExportName(document.visibleName, "Notebook")
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val outputFile = File(exportDir, "${safeTitle}_annotated.pdf")
 
@@ -106,8 +107,135 @@ object DocumentExporter {
             pdfDoc.close()
         }
 
-        saveCopyToPublicDownloads(context, outputFile, "${safeTitle}_annotated.pdf", "application/pdf")
+        if (saveToPublicDownloads) {
+            saveCopyToPublicDownloads(context, outputFile, "${safeTitle}_annotated.pdf", "application/pdf")
+        }
         outputFile
+    }
+
+    internal fun sanitizeExportName(raw: String, fallback: String): String =
+        raw.filter { it.isLetterOrDigit() || it == ' ' || it == '_' || it == '-' }
+            .trim()
+            .ifBlank { fallback }
+
+    /**
+     * Collects all non-deleted documents inside [folder] recursively, paired with their
+     * sanitized relative subfolder path (empty string for direct children). Cycle-safe.
+     */
+    internal fun collectFolderDocuments(
+        folder: DocumentItem,
+        allDocuments: List<DocumentItem>
+    ): List<Pair<String, DocumentItem>> {
+        val active = allDocuments.filter { !it.deleted && it.parent != "trash" }
+        val childrenByParent = active.groupBy { it.parent }
+        val out = mutableListOf<Pair<String, DocumentItem>>()
+        val visitedFolders = hashSetOf(folder.id)
+
+        fun walk(parentId: String, prefix: String) {
+            val children = childrenByParent[parentId]
+                .orEmpty()
+                .sortedWith(compareBy<DocumentItem>({ it.isFolder }, { it.visibleName.lowercase() }))
+            for (child in children) {
+                if (child.isFolder) {
+                    if (visitedFolders.add(child.id)) {
+                        val sub = sanitizeExportName(child.visibleName, "Folder")
+                        val nextPrefix = if (prefix.isEmpty()) sub else "$prefix/$sub"
+                        walk(child.id, nextPrefix)
+                    }
+                } else {
+                    out.add(prefix to child)
+                }
+            }
+        }
+
+        walk(folder.id, "")
+        return out
+    }
+
+    internal fun uniqueZipEntryName(desired: String, used: MutableSet<String>): String {
+        if (used.add(desired)) return desired
+        val dot = desired.lastIndexOf('.')
+        val base = if (dot > 0) desired.substring(0, dot) else desired
+        val ext = if (dot > 0) desired.substring(dot) else ""
+        var n = 2
+        while (true) {
+            val candidate = "${base}_$n$ext"
+            if (used.add(candidate)) return candidate
+            n++
+        }
+    }
+
+    /**
+     * Exports a folder recursively as a ZIP containing annotated PDFs and cached original files.
+     */
+    suspend fun exportFolderAsZip(
+        context: Context,
+        folder: DocumentItem,
+        allDocuments: List<DocumentItem>,
+        blobStore: BlobStore?,
+        annotationStore: AnnotationStore?
+    ): File = withContext(Dispatchers.Default) {
+        val items = collectFolderDocuments(folder, allDocuments)
+        if (items.isEmpty()) {
+            throw IllegalStateException("Folder \"${folder.visibleName}\" has no documents to export")
+        }
+
+        val safeFolderName = sanitizeExportName(folder.visibleName, "Folder")
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val zipFile = File(exportDir, "${safeFolderName}_export.zip")
+        val usedEntries = HashSet<String>()
+
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zos ->
+            for ((relDir, doc) in items) {
+                val safeTitle = sanitizeExportName(doc.visibleName, "Document")
+                val dirPrefix = if (relDir.isEmpty()) "" else "$relDir/"
+
+                // 1. Include cached original payload (.pdf or .epub) when available locally
+                val origEntry = doc.subfiles.entries.firstOrNull {
+                    it.key.endsWith(".pdf", ignoreCase = true) || it.key.endsWith(".epub", ignoreCase = true)
+                }
+                val origFile = origEntry?.value
+                    ?.takeIf { blobStore?.hasBlob(it) == true }
+                    ?.let { blobStore?.getBlobFile(it) }
+                    ?.takeIf { it.exists() && it.length() > 0L }
+
+                if (origFile != null) {
+                    val ext = origEntry.key.substringAfterLast('.', "pdf").lowercase()
+                    val entryName = uniqueZipEntryName("${dirPrefix}originals/${safeTitle}.$ext", usedEntries)
+                    zos.putNextEntry(ZipEntry(entryName))
+                    origFile.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                }
+
+                // 2. Render & include annotated PDF
+                val pdfRenderer = if (origFile != null && origEntry.key.endsWith(".pdf", ignoreCase = true)) {
+                    PdfDocumentRenderer.open(origFile)
+                } else null
+                val totalPages = maxOf(doc.pages.size, doc.pageCount, pdfRenderer?.pageCount ?: 0, 1)
+                var annotatedFile: File? = null
+                try {
+                    annotatedFile = exportAnnotatedPdf(
+                        context = context,
+                        document = doc,
+                        totalPages = totalPages,
+                        pdfRenderer = pdfRenderer,
+                        blobStore = blobStore,
+                        annotationStore = annotationStore,
+                        saveToPublicDownloads = false
+                    )
+                    val entryName = uniqueZipEntryName("${dirPrefix}${safeTitle}_annotated.pdf", usedEntries)
+                    zos.putNextEntry(ZipEntry(entryName))
+                    annotatedFile.inputStream().use { it.copyTo(zos) }
+                    zos.closeEntry()
+                } finally {
+                    pdfRenderer?.close()
+                    annotatedFile?.delete()
+                }
+            }
+        }
+
+        saveCopyToPublicDownloads(context, zipFile, "${safeFolderName}_export.zip", "application/zip")
+        zipFile
     }
 
     /**

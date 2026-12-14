@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuOpen
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.ViewSidebar
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -40,7 +41,9 @@ import com.unremarkable.android.R
 import com.unremarkable.android.storage.AnnotationStore
 import com.unremarkable.android.storage.AppSettings
 import com.unremarkable.android.storage.TaskItem
+import com.unremarkable.android.ui.screens.AskScreen
 import com.unremarkable.android.ui.screens.DocumentFilter
+import com.unremarkable.android.ui.screens.HighlightsScreen
 import com.unremarkable.android.ui.screens.LibraryScreen
 import com.unremarkable.android.ui.screens.LibrarySort
 import com.unremarkable.android.ui.screens.LibraryViewMode
@@ -48,6 +51,9 @@ import com.unremarkable.android.ui.screens.ReaderScreen
 import com.unremarkable.android.ui.screens.TasksScreen
 import com.unremarkable.android.ui.screens.ToolsScreen
 import com.unremarkable.core.cloud.BlobStore
+import com.unremarkable.core.cloud.CompanionAskResponse
+import com.unremarkable.core.cloud.CompanionHighlightBook
+import com.unremarkable.core.cloud.CompanionSearchResult
 import com.unremarkable.core.cloud.RMCloudClient
 import com.unremarkable.core.model.DocumentItem
 import java.io.File
@@ -65,6 +71,18 @@ enum class PhoneTab(val label: String) {
     TOOLS("Tools")
 }
 
+private enum class FoldablePane {
+    LIBRARY,
+    TASKS,
+    HIGHLIGHTS,
+    ASK
+}
+
+private enum class PhoneCompanionOverlay {
+    HIGHLIGHTS,
+    ASK
+}
+
 @Composable
 fun AdaptiveScaffold(
     documents: List<DocumentItem>,
@@ -79,9 +97,11 @@ fun AdaptiveScaffold(
     onSyncNow: () -> Unit,
     onPairAccount: () -> Unit = {},
     onQuickCapture: () -> Unit,
+    onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
+    onExportFolder: ((DocumentItem) -> Unit)? = null,
     availableUpdateVersion: String? = null,
     onCheckForUpdate: () -> Unit = {},
     onOpenSettings: () -> Unit,
@@ -116,6 +136,23 @@ fun AdaptiveScaffold(
     tasksNotebookSyncEnabled: Boolean = true,
     onToggleTasksNotebookSync: (Boolean) -> Unit = {},
     onPageChanged: ((docId: String, pageIndex: Int) -> Unit)? = null,
+    isTasksCompanionMode: Boolean = false,
+    isTasksReadOnly: Boolean = false,
+    tasksCompanionBanner: String? = null,
+    companionSearchEnabled: Boolean = false,
+    companionSearchResults: List<CompanionSearchResult> = emptyList(),
+    isSearchingCompanion: Boolean = false,
+    companionSearchError: String? = null,
+    companionUnreachableBanner: String? = null,
+    onCompanionSearchQueryChanged: (String) -> Unit = {},
+    companionShowHighlights: Boolean = false,
+    companionHighlights: List<CompanionHighlightBook> = emptyList(),
+    isRefreshingHighlights: Boolean = false,
+    onRefreshHighlights: () -> Unit = {},
+    companionShowAsk: Boolean = false,
+    onAskCompanion: (suspend (String) -> Result<CompanionAskResponse>)? = null,
+    companionStatusSummary: String? = null,
+    onEditPageText: (suspend (docId: String, pageIndex: Int, markdown: String) -> DocumentItem?)? = null,
     modifier: Modifier = Modifier
 ) {
     val configuration = LocalConfiguration.current
@@ -126,7 +163,23 @@ fun AdaptiveScaffold(
     var focusSearchTrigger by remember { mutableLongStateOf(0L) }
     var showFavoritesShelf by remember { mutableStateOf(false) }
     var activePhoneTab by remember { mutableStateOf(PhoneTab.LIBRARY) }
-    var showFoldableTasks by remember { mutableStateOf(false) }
+    var activeFoldablePane by remember { mutableStateOf(FoldablePane.LIBRARY) }
+    var phoneCompanionOverlay by remember { mutableStateOf<PhoneCompanionOverlay?>(null) }
+
+    LaunchedEffect(companionShowHighlights, companionShowAsk) {
+        if (activeFoldablePane == FoldablePane.HIGHLIGHTS && !companionShowHighlights) {
+            activeFoldablePane = FoldablePane.LIBRARY
+        }
+        if (activeFoldablePane == FoldablePane.ASK && !companionShowAsk) {
+            activeFoldablePane = FoldablePane.LIBRARY
+        }
+        if (phoneCompanionOverlay == PhoneCompanionOverlay.HIGHLIGHTS && !companionShowHighlights) {
+            phoneCompanionOverlay = null
+        }
+        if (phoneCompanionOverlay == PhoneCompanionOverlay.ASK && !companionShowAsk) {
+            phoneCompanionOverlay = null
+        }
+    }
 
     val openTaskCount = remember(tasks) { tasks.count { !it.completed } }
     val activeDocCount = remember(documents) {
@@ -137,6 +190,9 @@ fun AdaptiveScaffold(
     val gridStates = remember { mutableMapOf<String, LazyGridState>() }
     val listStates = remember { mutableMapOf<String, LazyListState>() }
     var searchQuery by remember { mutableStateOf("") }
+    LaunchedEffect(searchQuery, companionSearchEnabled) {
+        onCompanionSearchQueryChanged(searchQuery)
+    }
     var selectedFilter by remember { mutableStateOf(DocumentFilter.ALL) }
     var sortMode by remember { mutableStateOf(LibrarySort.MODIFIED) }
     var viewMode by remember {
@@ -157,7 +213,8 @@ fun AdaptiveScaffold(
     fun goHome() {
         searchQuery = ""
         selectedFilter = DocumentFilter.ALL
-        showFoldableTasks = false
+        activeFoldablePane = FoldablePane.LIBRARY
+        phoneCompanionOverlay = null
         activePhoneTab = PhoneTab.LIBRARY
         onOpenFolder("")
         onSelectDocument(null)
@@ -168,7 +225,8 @@ fun AdaptiveScaffold(
             if (event.isCtrlPressed || event.isMetaPressed) {
                 when (event.key) {
                     Key.F -> {
-                        showFoldableTasks = false
+                        activeFoldablePane = FoldablePane.LIBRARY
+                        phoneCompanionOverlay = null
                         activePhoneTab = PhoneTab.LIBRARY
                         onSelectDocument(null)
                         focusSearchTrigger = System.currentTimeMillis()
@@ -212,7 +270,9 @@ fun AdaptiveScaffold(
                         isSyncing = isSyncing,
                         documents = documents,
                         openTaskCount = openTaskCount,
-                        isTasksActive = selectedDocument == null && showFoldableTasks,
+                        activePane = if (selectedDocument == null) activeFoldablePane else FoldablePane.LIBRARY,
+                        showHighlights = companionShowHighlights,
+                        showAsk = companionShowAsk,
                         currentFolderId = currentFolderId,
                         selectedDocument = selectedDocument,
                         selectedFilter = selectedFilter,
@@ -220,7 +280,7 @@ fun AdaptiveScaffold(
                         onToggleMinimized = { setMinimized(!isSidebarMinimized) },
                         onGoHome = ::goHome,
                         onBackToLibrary = {
-                            showFoldableTasks = false
+                            activeFoldablePane = FoldablePane.LIBRARY
                             if (selectedDocument != null) {
                                 onSelectDocument(null)
                             } else {
@@ -229,17 +289,26 @@ fun AdaptiveScaffold(
                         },
                         onTasksClick = {
                             onSelectDocument(null)
-                            showFoldableTasks = true
+                            activeFoldablePane = FoldablePane.TASKS
+                        },
+                        onHighlightsClick = {
+                            onSelectDocument(null)
+                            activeFoldablePane = FoldablePane.HIGHLIGHTS
+                            onRefreshHighlights()
+                        },
+                        onAskClick = {
+                            onSelectDocument(null)
+                            activeFoldablePane = FoldablePane.ASK
                         },
                         onSearchClick = {
-                            showFoldableTasks = false
+                            activeFoldablePane = FoldablePane.LIBRARY
                             if (selectedDocument != null) {
                                 onSelectDocument(null)
                             }
                             focusSearchTrigger = System.currentTimeMillis()
                         },
                         onPinnedClick = {
-                            showFoldableTasks = false
+                            activeFoldablePane = FoldablePane.LIBRARY
                             if (selectedDocument != null) {
                                 showFavoritesShelf = true
                             } else {
@@ -251,6 +320,7 @@ fun AdaptiveScaffold(
                             }
                         },
                         onOpenMeetingRecorder = onOpenMeetingRecorder,
+                        onNewTypedNotebook = onNewTypedNotebook,
                         onQuickCapture = onQuickCapture,
                         onOpenWebClipper = onOpenWebClipper,
                         onOpenConverter = onOpenConverter,
@@ -258,7 +328,7 @@ fun AdaptiveScaffold(
                         onOpenSettings = onOpenSettings,
                         onEnterFullscreen = { isReaderFullscreen = true },
                         onSelectDocument = { doc ->
-                            showFoldableTasks = false
+                            activeFoldablePane = FoldablePane.LIBRARY
                             onSelectDocument(doc)
                         }
                     )
@@ -273,12 +343,11 @@ fun AdaptiveScaffold(
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 AnimatedContent(
-                    targetState = Triple(selectedDocument, showFoldableTasks, selectedDocumentInitialPage),
-                    contentKey = { (doc, tasksOpen, _) ->
+                    targetState = Triple(selectedDocument, activeFoldablePane, selectedDocumentInitialPage),
+                    contentKey = { (doc, pane, _) ->
                         when {
                             doc != null -> "reader:${doc.id}"
-                            tasksOpen -> "tasks"
-                            else -> "library"
+                            else -> pane.name
                         }
                     },
                     transitionSpec = {
@@ -286,7 +355,7 @@ fun AdaptiveScaffold(
                     },
                     label = "FoldableStageTransition",
                     modifier = Modifier.fillMaxSize()
-                ) { (targetDoc, tasksOpen, pageOverride) ->
+                ) { (targetDoc, pane, pageOverride) ->
                     when {
                         targetDoc != null -> {
                             ReaderScreen(
@@ -305,10 +374,11 @@ fun AdaptiveScaffold(
                                 onOpenMeetingRecorder = onOpenMeetingRecorder,
                                 onOptimizeCurrentPdf = onOptimizeCurrentPdf,
                                 onPageChanged = onPageChanged,
+                                onEditPageText = onEditPageText,
                                 onBack = { onSelectDocument(null) }
                             )
                         }
-                        tasksOpen -> {
+                        pane == FoldablePane.TASKS -> {
                             TasksScreen(
                                 tasks = tasks,
                                 documents = documents,
@@ -326,6 +396,30 @@ fun AdaptiveScaffold(
                                 onEditTask = onEditTask,
                                 tasksNotebookSyncEnabled = tasksNotebookSyncEnabled,
                                 onToggleTasksNotebookSync = onToggleTasksNotebookSync,
+                                isCompanionMode = isTasksCompanionMode,
+                                isReadOnly = isTasksReadOnly,
+                                companionBanner = tasksCompanionBanner,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        pane == FoldablePane.HIGHLIGHTS -> {
+                            HighlightsScreen(
+                                books = companionHighlights,
+                                documents = documents,
+                                isRefreshing = isRefreshingHighlights,
+                                unreachableBanner = companionUnreachableBanner,
+                                hasSideRail = true,
+                                onRefresh = onRefreshHighlights,
+                                onOpenDocumentAtPage = onOpenDocumentAtPage,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        pane == FoldablePane.ASK && onAskCompanion != null -> {
+                            AskScreen(
+                                documents = documents,
+                                hasSideRail = true,
+                                onAsk = onAskCompanion,
+                                onOpenDocumentAtPage = onOpenDocumentAtPage,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -355,13 +449,16 @@ fun AdaptiveScaffold(
                                 onMinimizeSidebar = { setMinimized(!isSidebarMinimized) },
                                 onGoHome = ::goHome,
                                 onOpenDocument = { onSelectDocument(it) },
+                                onOpenDocumentAtPage = onOpenDocumentAtPage,
                                 onOpenFolder = onOpenFolder,
                                 onSyncNow = onSyncNow,
                                 onPairAccount = onPairAccount,
                                 onQuickCapture = onQuickCapture,
+                                onNewTypedNotebook = onNewTypedNotebook,
                                 onOpenWebClipper = onOpenWebClipper,
                                 onOpenConverter = onOpenConverter,
                                 onOptimizeDocument = onOptimizeDocument,
+                                onExportFolder = onExportFolder,
                                 onOpenSettings = onOpenSettings,
                                 onOpenMeetingRecorder = onOpenMeetingRecorder,
                                 onTogglePin = onTogglePin,
@@ -371,6 +468,11 @@ fun AdaptiveScaffold(
                                 onRestoreDocument = onRestoreDocument,
                                 onCreateFolder = onCreateFolder,
                                 onMoveDocuments = onMoveDocuments,
+                                companionSearchEnabled = companionSearchEnabled,
+                                companionSearchResults = companionSearchResults,
+                                isSearchingCompanion = isSearchingCompanion,
+                                companionSearchError = companionSearchError,
+                                companionUnreachableBanner = companionUnreachableBanner,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -439,6 +541,7 @@ fun AdaptiveScaffold(
                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                         onOptimizeCurrentPdf = onOptimizeCurrentPdf,
                         onPageChanged = onPageChanged,
+                        onEditPageText = onEditPageText,
                         onBack = { onSelectDocument(null) }
                     )
                 } else {
@@ -531,13 +634,16 @@ fun AdaptiveScaffold(
                                         onExternalViewModeChange = ::updateViewMode,
                                         onGoHome = ::goHome,
                                         onOpenDocument = { onSelectDocument(it) },
+                                        onOpenDocumentAtPage = onOpenDocumentAtPage,
                                         onOpenFolder = onOpenFolder,
                                         onSyncNow = onSyncNow,
                                         onPairAccount = onPairAccount,
                                         onQuickCapture = onQuickCapture,
+                                        onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenConverter = onOpenConverter,
                                         onOptimizeDocument = onOptimizeDocument,
+                                onExportFolder = onExportFolder,
                                         onOpenSettings = onOpenSettings,
                                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                                         onTogglePin = onTogglePin,
@@ -547,6 +653,11 @@ fun AdaptiveScaffold(
                                         onRestoreDocument = onRestoreDocument,
                                         onCreateFolder = onCreateFolder,
                                         onMoveDocuments = onMoveDocuments,
+                                        companionSearchEnabled = companionSearchEnabled,
+                                        companionSearchResults = companionSearchResults,
+                                        isSearchingCompanion = isSearchingCompanion,
+                                        companionSearchError = companionSearchError,
+                                        companionUnreachableBanner = companionUnreachableBanner,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -568,6 +679,9 @@ fun AdaptiveScaffold(
                                         onEditTask = onEditTask,
                                         tasksNotebookSyncEnabled = tasksNotebookSyncEnabled,
                                         onToggleTasksNotebookSync = onToggleTasksNotebookSync,
+                                        isCompanionMode = isTasksCompanionMode,
+                                        isReadOnly = isTasksReadOnly,
+                                        companionBanner = tasksCompanionBanner,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -597,9 +711,11 @@ fun AdaptiveScaffold(
                                         },
                                         onSyncNow = onSyncNow,
                                         onQuickCapture = onQuickCapture,
+                                        onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenConverter = onOpenConverter,
                                         onOptimizeDocument = onOptimizeDocument,
+                                onExportFolder = onExportFolder,
                                         onOpenSettings = onOpenSettings,
                                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                                         onTogglePin = onTogglePin,
@@ -621,6 +737,7 @@ fun AdaptiveScaffold(
                                         openTaskCount = openTaskCount,
                                         availableUpdateVersion = availableUpdateVersion,
                                         onQuickCapture = onQuickCapture,
+                                        onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                                         onOpenConverter = onOpenConverter,
@@ -632,11 +749,56 @@ fun AdaptiveScaffold(
                                         onCheckForUpdate = onCheckForUpdate,
                                         onOpenSettings = onOpenSettings,
                                         onPairAccount = onPairAccount,
+                                        companionShowHighlights = companionShowHighlights,
+                                        companionShowAsk = companionShowAsk,
+                                        companionStatusSummary = companionStatusSummary,
+                                        onOpenHighlights = {
+                                            onRefreshHighlights()
+                                            phoneCompanionOverlay = PhoneCompanionOverlay.HIGHLIGHTS
+                                        },
+                                        onOpenAsk = {
+                                            phoneCompanionOverlay = PhoneCompanionOverlay.ASK
+                                        },
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
                             }
                         }
+                    }
+
+                    when (phoneCompanionOverlay) {
+                        PhoneCompanionOverlay.HIGHLIGHTS -> {
+                            HighlightsScreen(
+                                books = companionHighlights,
+                                documents = documents,
+                                isRefreshing = isRefreshingHighlights,
+                                unreachableBanner = companionUnreachableBanner,
+                                hasSideRail = false,
+                                onRefresh = onRefreshHighlights,
+                                onOpenDocumentAtPage = { doc, pageIdx ->
+                                    phoneCompanionOverlay = null
+                                    onOpenDocumentAtPage(doc, pageIdx)
+                                },
+                                onBack = { phoneCompanionOverlay = null },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        PhoneCompanionOverlay.ASK -> {
+                            if (onAskCompanion != null) {
+                                AskScreen(
+                                    documents = documents,
+                                    hasSideRail = false,
+                                    onAsk = onAskCompanion,
+                                    onOpenDocumentAtPage = { doc, pageIdx ->
+                                        phoneCompanionOverlay = null
+                                        onOpenDocumentAtPage(doc, pageIdx)
+                                    },
+                                    onBack = { phoneCompanionOverlay = null },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                        null -> Unit
                     }
                 }
             }
@@ -650,7 +812,9 @@ private fun FoldableSideMenu(
     isSyncing: Boolean,
     documents: List<DocumentItem>,
     openTaskCount: Int,
-    isTasksActive: Boolean,
+    activePane: FoldablePane,
+    showHighlights: Boolean,
+    showAsk: Boolean,
     currentFolderId: String,
     selectedDocument: DocumentItem?,
     selectedFilter: DocumentFilter,
@@ -659,10 +823,13 @@ private fun FoldableSideMenu(
     onGoHome: () -> Unit,
     onBackToLibrary: () -> Unit,
     onTasksClick: () -> Unit,
+    onHighlightsClick: () -> Unit,
+    onAskClick: () -> Unit,
     onSearchClick: () -> Unit,
     onPinnedClick: () -> Unit,
     onOpenMeetingRecorder: () -> Unit,
     onQuickCapture: () -> Unit,
+    onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
     onSyncNow: () -> Unit,
@@ -755,7 +922,7 @@ private fun FoldableSideMenu(
 
             // 3. Core Workspace Navigation
             val isLibraryActive = selectedDocument == null &&
-                !isTasksActive &&
+                activePane == FoldablePane.LIBRARY &&
                 selectedFilter != DocumentFilter.PINNED &&
                 searchQuery.isBlank()
 
@@ -770,7 +937,7 @@ private fun FoldableSideMenu(
             SideMenuItem(
                 icon = Icons.Default.TaskAlt,
                 label = if (openTaskCount > 0) "Tasks ($openTaskCount)" else "Tasks",
-                selected = isTasksActive,
+                selected = selectedDocument == null && activePane == FoldablePane.TASKS,
                 expandAlpha = expandAlpha,
                 badgeCount = openTaskCount,
                 onClick = onTasksClick
@@ -779,7 +946,7 @@ private fun FoldableSideMenu(
             SideMenuItem(
                 icon = Icons.Default.Search,
                 label = "Search",
-                selected = selectedDocument == null && !isTasksActive && searchQuery.isNotBlank(),
+                selected = selectedDocument == null && activePane == FoldablePane.LIBRARY && searchQuery.isNotBlank(),
                 expandAlpha = expandAlpha,
                 onClick = onSearchClick
             )
@@ -787,10 +954,30 @@ private fun FoldableSideMenu(
             SideMenuItem(
                 icon = Icons.Default.Star,
                 label = "Pinned",
-                selected = selectedDocument == null && !isTasksActive && selectedFilter == DocumentFilter.PINNED,
+                selected = selectedDocument == null && activePane == FoldablePane.LIBRARY && selectedFilter == DocumentFilter.PINNED,
                 expandAlpha = expandAlpha,
                 onClick = onPinnedClick
             )
+
+            if (showHighlights) {
+                SideMenuItem(
+                    icon = Icons.Default.FormatQuote,
+                    label = "Highlights",
+                    selected = selectedDocument == null && activePane == FoldablePane.HIGHLIGHTS,
+                    expandAlpha = expandAlpha,
+                    onClick = onHighlightsClick
+                )
+            }
+
+            if (showAsk) {
+                SideMenuItem(
+                    icon = Icons.Default.AutoAwesome,
+                    label = "Ask Library",
+                    selected = selectedDocument == null && activePane == FoldablePane.ASK,
+                    expandAlpha = expandAlpha,
+                    onClick = onAskClick
+                )
+            }
 
             HorizontalDivider(
                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
@@ -798,6 +985,14 @@ private fun FoldableSideMenu(
             )
 
             // 4. Creation & Capture Actions
+            SideMenuItem(
+                icon = Icons.AutoMirrored.Filled.NoteAdd,
+                label = "New Notebook",
+                selected = false,
+                expandAlpha = expandAlpha,
+                onClick = onNewTypedNotebook
+            )
+
             SideMenuItem(
                 icon = Icons.Default.Mic,
                 label = "Record Meeting",

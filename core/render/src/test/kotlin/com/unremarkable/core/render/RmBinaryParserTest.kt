@@ -10,9 +10,13 @@ import java.nio.charset.StandardCharsets
 class RmBinaryParserTest {
 
     @Test
-    fun `parses legacy v5 rm file with strokes`() {
+    fun `v3 and v5 use different stroke headers and top left coordinates`() {
+        for (version in listOf(3, 5)) checkLegacy(version)
+    }
+
+    private fun checkLegacy(version: Int) {
         val out = ByteArrayOutputStream()
-        out.write("reMarkable .lines file, version=5          ".toByteArray(StandardCharsets.US_ASCII))
+        out.write("reMarkable .lines file, version=$version          ".toByteArray(StandardCharsets.US_ASCII))
 
         val body = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
         body.putInt(1) // 1 layer
@@ -21,12 +25,12 @@ class RmBinaryParserTest {
         body.putInt(6) // BLUE
         body.putInt(0) // unk1
         body.putFloat(2.0f) // width
-        body.putInt(0) // unk2 (v5)
+        if (version == 5) body.putInt(123) // unk2
         body.putInt(2) // 2 points
         // Point 1
         body.putFloat(120f); body.putFloat(240f); body.putFloat(1f); body.putFloat(0f); body.putFloat(2f); body.putFloat(0.8f)
         // Point 2
-        body.putFloat(300f); body.putFloat(420f); body.putFloat(1f); body.putFloat(0f); body.putFloat(2f); body.putFloat(0.9f)
+        body.putFloat(300f); body.putFloat(420f); body.putFloat(1f); body.putFloat(0f); body.putFloat(2f); body.putFloat(1.5f)
 
         out.write(body.array(), 0, body.position())
 
@@ -41,6 +45,19 @@ class RmBinaryParserTest {
         assertEquals(2, stroke.points.size)
         assertEquals(120f, stroke.points[0].x, 0.01f)
         assertEquals(420f, stroke.points[1].y, 0.01f)
+        assertEquals(1f, stroke.points[1].pressure)
+        assertNull(RmBinaryParser.parse(out.toByteArray().copyOf(out.size() - 1)))
+    }
+
+    @Test
+    fun `Mac scene fixtures retain layers and typed content`() {
+        fun parse(name: String): Page {
+            val bytes = javaClass.getResourceAsStream("/fixtures/$name.rm")!!.use { it.readBytes() }
+            return requireNotNull(RmBinaryParser.parse(bytes)).also { assertTrue(it.hasContent, name) }
+        }
+        assertEquals(2, parse("Normal_A_stroke_2_layers").layers.size)
+        assertTrue(parse("Normal_AB").typedParagraphs.joinToString("") { it.text }.contains("AB"))
+        assertTrue(parse("With_SceneInfo_Block").centerOriginX)
     }
 
     @Test

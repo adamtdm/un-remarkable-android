@@ -3,7 +3,15 @@ package com.unremarkable.core.cloud
 import com.unremarkable.core.model.DocumentItem
 import com.unremarkable.core.model.DocumentMetadata
 import com.unremarkable.core.model.Entry
+import com.unremarkable.core.model.NotebookEdit
+import com.unremarkable.core.model.PageRef
 import com.unremarkable.core.model.SyncRepository
+import com.unremarkable.core.model.TaskText
+import com.unremarkable.core.render.ParagraphStyle
+import com.unremarkable.core.render.RmBinaryParser
+import com.unremarkable.core.render.RmWriter
+import com.unremarkable.core.render.TypedParagraph
+import com.unremarkable.core.render.TypedTextMarkdown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -25,6 +33,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.booleanOrNull
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -56,6 +69,15 @@ class SyncEngine(
 ) {
     private val syncMutex = Mutex()
     private val lastPushedPositionByDocId = ConcurrentHashMap<String, Int>()
+    private val notebookStore by lazy {
+        NotebookStore(
+            client = client,
+            blobs = blobStore,
+            repository = repository,
+            readDocument = ::fetchDocumentMetadata,
+            readBlob = ::getOrFetchBlob
+        )
+    }
 
     suspend fun sync(onProgress: (SyncProgress) -> Unit = {}): SyncResult = withContext(Dispatchers.IO) {
         syncMutex.withLock {
@@ -88,6 +110,19 @@ class SyncEngine(
 
                 val pendingLocalDocs = allLocalItems.filter { it.localOnly && !it.isFolder && !it.isDemoSeed }
                 for (localDoc in pendingLocalDocs) {
+                    if (TypedNotebook.isNativeNotebook(localDoc)) {
+                        try {
+                            onProgress(SyncProgress("Uploading", 2, 100, "Syncing notebook ${localDoc.visibleName}..."))
+                            notebookStore.push(localDoc)
+                            lastNotebookSyncError = null
+                            uploadedLocalIds.add(localDoc.id)
+                        } catch (e: Exception) {
+                            lastNotebookSyncError = "${e::class.simpleName}: ${e.message}"
+                            // Keep localOnly = true so offline or transient failure never loses user edits
+                        }
+                        continue
+                    }
+
                     val payloadHash = localDoc.subfiles.entries
                         .firstOrNull { it.key.endsWith(".pdf", true) || it.key.endsWith(".epub", true) }
                         ?.value
@@ -167,6 +202,13 @@ class SyncEngine(
                                 val prev = existingById[docEntry.docId]
                                 val item = if (
                                     prev != null &&
+                                    prev.localOnly &&
+                                    prev.id !in uploadedLocalIds
+                                ) {
+                                    // Preserve unpushed local edits rather than overwriting with stale cloud state
+                                    prev
+                                } else if (
+                                    prev != null &&
                                     !prev.localOnly &&
                                     prev.hash == docEntry.hash &&
                                     (prev.isFolder || prev.subfiles.isNotEmpty())
@@ -182,13 +224,22 @@ class SyncEngine(
                                                 cachedContent?.let { String(it, StandardCharsets.UTF_8) }
                                             )
                                             if (meta.lastOpenedPage > 0) {
-                                                prev.copy(lastOpenedPage = meta.lastOpenedPage)
+                                                prev.copy(
+                                                    lastOpenedPage = meta.lastOpenedPage,
+                                                    sizeBytes = if (prev.sizeBytes > 0L) prev.sizeBytes else docEntry.size
+                                                )
+                                            } else if (prev.sizeBytes == 0L && docEntry.size > 0L) {
+                                                prev.copy(sizeBytes = docEntry.size)
                                             } else {
                                                 prev
                                             }
+                                        } else if (prev.sizeBytes == 0L && docEntry.size > 0L) {
+                                            prev.copy(sizeBytes = docEntry.size)
                                         } else {
                                             prev
                                         }
+                                    } else if (prev.sizeBytes == 0L && docEntry.size > 0L) {
+                                        prev.copy(sizeBytes = docEntry.size)
                                     } else {
                                         prev
                                     }
@@ -252,6 +303,7 @@ class SyncEngine(
 
         val metadata = DocumentMetadata.parseFromRaw(metadataJson, contentJson)
         val subfileMap = subfiles.associate { it.docId to it.hash }
+        val totalSizeBytes = subfiles.sumOf { it.size.coerceAtLeast(0L) }
 
         return DocumentItem(
             id = docId,
@@ -268,7 +320,9 @@ class SyncEngine(
             subfiles = subfileMap,
             pages = metadata.pages,
             localOnly = false,
-            lastOpenedPage = metadata.lastOpenedPage
+            lastOpenedPage = metadata.lastOpenedPage,
+            authoredHere = TypedNotebook.wasAuthoredHere(contentJson),
+            sizeBytes = totalSizeBytes
         )
     }
 
@@ -456,6 +510,275 @@ class SyncEngine(
     @Volatile
     var lastMetadataSyncError: String? = null
         private set
+
+    /** Human-readable reason for the most recent failed notebook sync operation, or null. */
+    @Volatile
+    var lastNotebookSyncError: String? = null
+        private set
+
+    /**
+     * Creates a native typed-text notebook from Markdown (`---` starts a new page).
+     * Persists locally first (`localOnly = true`) so offline or failed cloud writes are never lost,
+     * then immediately attempts to push over sync15.
+     */
+    suspend fun createTypedNotebook(
+        title: String,
+        markdown: String,
+        parentId: String = "",
+        tags: List<TypedNotebook.ContentTag> = emptyList(),
+        docId: String = UUID.randomUUID().toString().lowercase(Locale.US),
+        nowMs: Long = System.currentTimeMillis()
+    ): DocumentItem {
+        val pages = TypedTextMarkdown.pagesFromMarkdown(markdown)
+            .ifEmpty { listOf(listOf(TypedParagraph(""))) }
+        return createTypedNotebookPages(
+            title = title,
+            pages = pages,
+            parentId = parentId,
+            tags = tags,
+            docId = docId,
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Creates (or rebuilds in place when an existing [docId] is passed) a native typed-text
+     * notebook with the given styled pages. Saves locally before attempting sync15 upload.
+     */
+    suspend fun createTypedNotebookPages(
+        title: String,
+        pages: List<List<TypedParagraph>>,
+        parentId: String = "",
+        tags: List<TypedNotebook.ContentTag> = emptyList(),
+        docId: String = UUID.randomUUID().toString().lowercase(Locale.US),
+        nowMs: Long = System.currentTimeMillis(),
+        styleEveryParagraph: Boolean = true
+    ): DocumentItem = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim().ifEmpty { "Untitled Notebook" }
+        val (files, pageIds) = TypedNotebook.files(
+            docId = docId,
+            title = cleanTitle,
+            parentId = parentId,
+            pages = pages,
+            tags = tags,
+            nowMs = nowMs,
+            styleEveryParagraph = styleEveryParagraph
+        )
+        val localDoc = TypedNotebook.persistLocally(
+            docId = docId,
+            title = cleanTitle,
+            parentId = parentId,
+            files = files,
+            pageIds = pageIds,
+            tags = tags,
+            nowMs = nowMs,
+            blobStore = blobStore,
+            localOnly = true
+        )
+        repository.upsertDocument(localDoc)
+
+        syncMutex.withLock {
+            val saved = notebookStore.save(localDoc)
+            lastNotebookSyncError = notebookStore.lastError
+            saved
+        }
+    }
+
+    /**
+     * Replaces the typed text of one page in a notebook (Markdown), preserving handwriting strokes.
+     * Updates the document in place (same [docId]). Offline edits stay `localOnly = true` and sync later.
+     */
+    suspend fun replacePageText(
+        docId: String,
+        pageIndex: Int,
+        markdown: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): DocumentItem? {
+        val paragraphs = TypedTextMarkdown.pagesFromMarkdown(markdown).flatten()
+            .ifEmpty { listOf(TypedParagraph("")) }
+        return replacePageParagraphs(docId, pageIndex, paragraphs, nowMs)
+    }
+
+    /**
+     * Replaces the typed paragraphs of one page in a notebook, preserving handwriting strokes.
+     * Refuses to overwrite uncached pages blindly or clobber concurrent tablet edits.
+     */
+    suspend fun replacePageParagraphs(
+        docId: String,
+        pageIndex: Int,
+        paragraphs: List<TypedParagraph>,
+        nowMs: Long = System.currentTimeMillis()
+    ): DocumentItem? = withContext(Dispatchers.IO) {
+        if (docId.startsWith(DocumentItem.DEMO_SEED_ID_PREFIX)) return@withContext null
+        syncMutex.withLock {
+            val doc = repository.getDocument(docId) ?: return@withLock null
+            if (!TypedNotebook.canReplaceText(doc)) return@withLock null
+            val pageId = resolvePageId(doc, pageIndex) ?: return@withLock null
+            val rmKey = doc.subfiles.keys.firstOrNull {
+                it == "$docId/$pageId.rm" || it == "$pageId.rm" || it.endsWith("/$pageId.rm")
+            } ?: "$docId/$pageId.rm"
+            val beforeHash = doc.subfiles[rmKey]
+            val existingBytes = if (beforeHash != null) {
+                blobStore.getBlob(beforeHash) ?: runCatching { getOrFetchBlob(beforeHash, rmKey) }.getOrNull()
+                    ?: return@withLock null
+            } else {
+                null
+            }
+            val updatedBytes = if (existingBytes != null) {
+                RmWriter.replacingText(existingBytes, paragraphs)
+            } else {
+                RmWriter.page(paragraphs = paragraphs)
+            }
+            val afterHash = notebookStore.store(updatedBytes)
+            val result = notebookStore.edit(doc, NotebookEdit.Replace(pageId, beforeHash, afterHash), nowMs)
+            lastNotebookSyncError = notebookStore.lastError
+            result
+        }
+    }
+
+    /**
+     * Appends paragraphs to a notebook page using CRDT-safe append (preserving existing text item IDs
+     * so anchored handwriting stays put). Durable offline edits replay against the latest tablet copy.
+     */
+    suspend fun appendToNotebook(
+        docId: String,
+        paragraphs: List<TypedParagraph>,
+        pageIndex: Int = 0,
+        nowMs: Long = System.currentTimeMillis()
+    ): DocumentItem? = withContext(Dispatchers.IO) {
+        if (paragraphs.isEmpty()) return@withContext repository.getDocument(docId)
+        if (docId.startsWith(DocumentItem.DEMO_SEED_ID_PREFIX)) return@withContext null
+        syncMutex.withLock {
+            val doc = repository.getDocument(docId) ?: return@withLock null
+            if (!TypedNotebook.isNativeNotebook(doc)) return@withLock null
+            val pageId = resolvePageId(doc, pageIndex) ?: return@withLock null
+            val lines = paragraphs.map { NotebookEdit.Line(it.text, it.style.code) }
+            val result = notebookStore.edit(doc, NotebookEdit.Append(pageId, lines, task = false), nowMs)
+            lastNotebookSyncError = notebookStore.lastError
+            result
+        }
+    }
+
+    /**
+     * Ticks an unchecked task (`[ ]` -> `[x]` or `CHECKBOX` -> `CHECKBOX_CHECKED`) in the generated
+     * Tasks notebook without rewriting other content. Replays durably if offline or uncached.
+     */
+    suspend fun tickTaskInNotebook(
+        docId: String,
+        taskText: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = withContext(Dispatchers.IO) {
+        val norm = TaskText.normalizeTaskText(taskText)
+        if (norm.isEmpty() || docId.startsWith(DocumentItem.DEMO_SEED_ID_PREFIX)) return@withContext false
+        syncMutex.withLock {
+            val doc = repository.getDocument(docId) ?: return@withLock false
+            if (!TypedNotebook.isNativeNotebook(doc)) return@withLock false
+            if (doc.tags.none { it.equals(TaskText.GENERATED_TAG, ignoreCase = true) }) return@withLock false
+            val updated = notebookStore.edit(doc, NotebookEdit.Tick(norm), nowMs)
+            lastNotebookSyncError = notebookStore.lastError
+            updated != null
+        }
+    }
+
+    /**
+     * Appends a new `[ ] <taskText>` line to the end of the generated Tasks notebook using CRDT-safe
+     * append. Replays durably if offline or uncached.
+     */
+    suspend fun appendTaskToNotebook(
+        docId: String,
+        taskLineText: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (taskLineText.isBlank() || docId.startsWith(DocumentItem.DEMO_SEED_ID_PREFIX)) return@withContext false
+        syncMutex.withLock {
+            val doc = repository.getDocument(docId) ?: return@withLock false
+            if (!TypedNotebook.isNativeNotebook(doc)) return@withLock false
+            if (doc.tags.none { it.equals(TaskText.GENERATED_TAG, ignoreCase = true) }) return@withLock false
+            val lastPageId = doc.pages.lastOrNull()?.pageId ?: resolvePageId(doc, 0) ?: return@withLock false
+            val line = NotebookEdit.Line(taskLineText, ParagraphStyle.PLAIN.code)
+            val updated = notebookStore.edit(doc, NotebookEdit.Append(lastPageId, listOf(line), task = true), nowMs)
+            lastNotebookSyncError = notebookStore.lastError
+            updated != null
+        }
+    }
+
+    /**
+     * Appends a timestamped entry to a "Quick Notes" typed notebook, creating it if missing.
+     */
+    suspend fun appendQuickNote(
+        text: String,
+        notebookTitle: String = DEFAULT_QUICK_NOTES_TITLE,
+        parentId: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): DocumentItem {
+        val stamp = QUICK_NOTE_DATE_FORMAT.format(Instant.ofEpochMilli(nowMs))
+        val bodyParagraphs = TypedTextMarkdown.pagesFromMarkdown(text).flatten()
+            .ifEmpty { listOf(TypedParagraph(text.trim(), ParagraphStyle.PLAIN)) }
+        val entry = listOf(
+            TypedParagraph("", ParagraphStyle.PLAIN),
+            TypedParagraph(stamp, ParagraphStyle.BOLD)
+        ) + bodyParagraphs
+
+        val existing = repository.getAllDocuments()
+            .filter {
+                !it.deleted &&
+                    !it.isFolder &&
+                    it.parent != "trash" &&
+                    TypedNotebook.isNativeNotebook(it) &&
+                    it.tags.none { tag -> tag.equals(TaskText.GENERATED_TAG, ignoreCase = true) } &&
+                    it.visibleName.trim().equals(notebookTitle.trim(), ignoreCase = true)
+            }
+            .sortedWith(
+                compareBy<DocumentItem> { it.parent != parentId }
+                    .thenBy { it.localOnly }
+                    .thenByDescending { it.lastModified }
+            )
+            .firstOrNull()
+
+        if (existing == null) {
+            val initialPage = listOf(TypedParagraph(notebookTitle.trim(), ParagraphStyle.HEADING)) + entry
+            return createTypedNotebookPages(
+                title = notebookTitle.trim(),
+                pages = listOf(initialPage),
+                parentId = parentId,
+                nowMs = nowMs
+            )
+        }
+        return appendToNotebook(existing.id, entry, pageIndex = 0, nowMs = nowMs) ?: existing
+    }
+
+    /**
+     * Sets `.content` `tags` (`[{"name", "timestamp"}]`) on a document in place (same [docId]).
+     */
+    suspend fun setDocumentTags(
+        docId: String,
+        tags: List<TypedNotebook.ContentTag>,
+        nowMs: Long = System.currentTimeMillis()
+    ): DocumentItem? = withContext(Dispatchers.IO) {
+        if (docId.startsWith(DocumentItem.DEMO_SEED_ID_PREFIX)) return@withContext null
+        syncMutex.withLock {
+            val doc = repository.getDocument(docId) ?: return@withLock null
+            if (!TypedNotebook.isNativeNotebook(doc)) return@withLock null
+            val tagMap = LinkedHashMap<String, Long>()
+            for (tag in tags) {
+                val clean = tag.name.trim()
+                if (clean.isNotEmpty()) tagMap[clean] = tag.timestamp
+            }
+            val result = notebookStore.edit(doc, NotebookEdit.Tags(tagMap), nowMs)
+            lastNotebookSyncError = notebookStore.lastError
+            result
+        }
+    }
+
+    private fun resolvePageId(doc: DocumentItem, pageIndex: Int): String? {
+        if (pageIndex < 0) return null
+        if (pageIndex in doc.pages.indices) return doc.pages[pageIndex].pageId
+        val rmIds = doc.subfiles.keys
+            .filter { it.endsWith(".rm", ignoreCase = true) }
+            .sorted()
+            .map { it.substringAfterLast('/').removeSuffix(".rm") }
+        return rmIds.getOrNull(pageIndex)
+    }
 
     suspend fun updateRemoteMetadataBatch(patches: List<MetadataPatch>): Boolean = withContext(Dispatchers.IO) {
         syncMutex.withLock {
@@ -683,5 +1006,12 @@ class SyncEngine(
         val fetched = client.getBlob(hash, filename)
         blobStore.putBlob(hash, fetched)
         return fetched
+    }
+
+    companion object {
+        const val DEFAULT_QUICK_NOTES_TITLE = "Quick Notes"
+        private val QUICK_NOTE_DATE_FORMAT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+                .withZone(ZoneId.systemDefault())
     }
 }

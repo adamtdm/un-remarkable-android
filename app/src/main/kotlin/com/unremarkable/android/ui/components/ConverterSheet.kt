@@ -52,7 +52,7 @@ fun ConverterSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (hasInputSource) fileName else "Select a PDF, CBZ, ZIP, or image to optimize",
+                    text = if (hasInputSource) fileName else "Select a PDF, EPUB, CBZ, ZIP, or image to optimize",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)

@@ -16,7 +16,10 @@ import java.util.*
 data class MeetingRecordingResult(
     val audioFile: File?,
     val transcript: String,
-    val durationSeconds: Long
+    val durationSeconds: Long,
+    val startedAtMs: Long = 0L,
+    val endedAtMs: Long = System.currentTimeMillis(),
+    val transcriptLines: List<MeetingTranscriptLine> = emptyList()
 )
 
 class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
@@ -30,7 +33,13 @@ class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
     private var durationSeconds = 0L
 
     private val accumulatedTranscript = StringBuilder()
+    private val recordedSegments = mutableListOf<MeetingTranscriptLine>()
     private var currentPartialText = ""
+    private var forceCloudSpeechFallback = false
+
+    @Volatile
+    var isUsingOnDeviceRecognition: Boolean = false
+        private set
 
     private var timerJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -40,16 +49,24 @@ class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
     var onDurationTick: ((Long) -> Unit)? = null
     var onErrorOccurred: ((String) -> Unit)? = null
 
+    fun isOnDeviceSpeechAvailable(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+    }
+
     fun isSpeechRecognitionAvailable(): Boolean {
-        return SpeechRecognizer.isRecognitionAvailable(context)
+        return isOnDeviceSpeechAvailable() || SpeechRecognizer.isRecognitionAvailable(context)
     }
 
     fun startRecording(title: String = "Meeting") {
         if (isRecording) return
         isRecording = true
         startTimeMillis = System.currentTimeMillis()
+        durationSeconds = 0L
         accumulatedTranscript.clear()
+        recordedSegments.clear()
         currentPartialText = ""
+        forceCloudSpeechFallback = false
 
         val speechAvailable = isSpeechRecognitionAvailable()
 
@@ -105,12 +122,31 @@ class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
         }
     }
 
+    private fun createPreferredSpeechRecognizer(): Pair<SpeechRecognizer, Boolean> {
+        if (!forceCloudSpeechFallback && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val available = runCatching {
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+            }.getOrDefault(false)
+            if (available) {
+                val onDevice = runCatching {
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                }.getOrNull()
+                if (onDevice != null) {
+                    return onDevice to true
+                }
+            }
+        }
+        return SpeechRecognizer.createSpeechRecognizer(context) to false
+    }
+
     private fun startSpeechListeningSession() {
         if (!isRecording) return
 
         try {
             speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+            val (recognizer, usingOnDevice) = createPreferredSpeechRecognizer()
+            isUsingOnDeviceRecognition = usingOnDevice
+            speechRecognizer = recognizer.apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -142,6 +178,17 @@ class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
                             return
                         }
 
+                        // If on-device speech pack is missing/unsupported, fall back to the standard recognizer
+                        if (isUsingOnDeviceRecognition &&
+                            !forceCloudSpeechFallback &&
+                            SpeechRecognizer.isRecognitionAvailable(context) &&
+                            (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                                error == SpeechRecognizer.ERROR_CLIENT)
+                        ) {
+                            forceCloudSpeechFallback = true
+                        }
+
                         // Seamlessly continue listening on routine pause / silence / busy
                         if (isRecording) {
                             scope.launch {
@@ -158,11 +205,13 @@ class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val text = matches?.firstOrNull()?.trim()
                         if (!text.isNullOrBlank()) {
-                            val timeStr = formatDuration(durationSeconds)
+                            val sec = durationSeconds
+                            val timeStr = formatDuration(sec)
                             if (accumulatedTranscript.isNotEmpty()) {
                                 accumulatedTranscript.append("\n\n")
                             }
                             accumulatedTranscript.append("[$timeStr] ").append(text)
+                            recordedSegments.add(MeetingTranscriptLine(speaker = "Me", startSeconds = sec, text = text))
                         }
                         currentPartialText = ""
                         onTranscriptChanged?.invoke(accumulatedTranscript.toString(), "")
@@ -220,21 +269,28 @@ class MeetingRecorderEngine(private val context: Context) : AutoCloseable {
 
         // Flush remaining partial text
         if (currentPartialText.isNotBlank()) {
-            val timeStr = formatDuration(durationSeconds)
+            val sec = durationSeconds
+            val timeStr = formatDuration(sec)
             if (accumulatedTranscript.isNotEmpty()) {
                 accumulatedTranscript.append("\n\n")
             }
             accumulatedTranscript.append("[$timeStr] ").append(currentPartialText)
+            recordedSegments.add(MeetingTranscriptLine(speaker = "Me", startSeconds = sec, text = currentPartialText))
             currentPartialText = ""
         }
 
+        val endedAtMs = System.currentTimeMillis()
+        val resolvedStartMs = startTimeMillis.takeIf { it > 0L } ?: (endedAtMs - durationSeconds * 1000L)
         val finalTranscript = accumulatedTranscript.toString()
         onTranscriptChanged?.invoke(finalTranscript, "")
 
         return MeetingRecordingResult(
             audioFile = audioOutputFile?.takeIf { it.exists() && it.length() > 0 },
             transcript = finalTranscript,
-            durationSeconds = durationSeconds
+            durationSeconds = durationSeconds,
+            startedAtMs = resolvedStartMs,
+            endedAtMs = endedAtMs,
+            transcriptLines = recordedSegments.toList()
         )
     }
 

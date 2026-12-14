@@ -2,6 +2,7 @@ package com.unremarkable.android.storage
 
 import android.content.Context
 import com.unremarkable.core.cloud.BlobStore
+import com.unremarkable.core.model.TaskText
 import com.unremarkable.core.model.DocumentItem
 import com.unremarkable.core.render.ParagraphStyle
 import com.unremarkable.core.render.RmBinaryParser
@@ -61,14 +62,9 @@ private data class TaskStorePayload(
  */
 object TaskExtractor {
 
-    const val GENERATED_TASK_TAG = "un-remarkable:generated-tasks"
+    const val GENERATED_TASK_TAG = TaskText.GENERATED_TAG
 
     private val leadingBulletRegex = Regex("""^(?:[-•]\s+)""")
-    private val leadingMarkersRegex = Regex(
-        """^(?:(?:[-•]\s+|\*\s*|(?:☐|☑)\s*|\[\s*[xX]?\s*\]\s*|(?:TODO|FIXME)\b\s*:\s*|(?:TODO|FIXME)\b\s+))+""",
-        RegexOption.IGNORE_CASE
-    )
-    private val whitespaceRegex = Regex("""\s+""")
     private val starStartRegex = Regex("""^(?:[-•]\s*)?\*\s*(.+)$""")
     private val checkboxRegex = Regex("""^(?:\*\s*)?(?:\[([xX ]?)\]|([☐☑]))\s*(.+)$""")
     private val todoRegex = Regex("""^(?:TODO|FIXME)\b(?:\s*:\s*|\s+)(.+)$""", RegexOption.IGNORE_CASE)
@@ -80,18 +76,8 @@ object TaskExtractor {
      * strips Markdown `**`/`__`, strips leading bullet/checkbox/`*`/`TODO:`/`FIXME:` markers,
      * collapses whitespace, and strips trailing `.`.
      */
-    fun cleanTaskText(text: String): String {
-        var cleaned = text.replace("**", "").replace("__", "").trim()
-        cleaned = leadingMarkersRegex.replace(cleaned, "")
-        cleaned = whitespaceRegex.replace(cleaned, " ").trim()
-        return cleaned.trimEnd('.').trim()
-    }
-
-    /**
-     * Normalizes task text for identity & deduplication (matches webapp `task_rules.normalize_task_text`).
-     */
-    fun normalizeTaskText(text: String): String =
-        cleanTaskText(text).lowercase(Locale.US)
+    fun cleanTaskText(text: String) = TaskText.cleanTaskText(text)
+    fun normalizeTaskText(text: String) = TaskText.normalizeTaskText(text)
 
     fun isConsolidatedTasksNotebook(doc: DocumentItem): Boolean =
         !doc.isFolder && doc.visibleName.trim().equals("Tasks", ignoreCase = true)
@@ -801,8 +787,7 @@ class TaskRepository(
                 ?: textMatches.firstOrNull()
 
             if (existing != null) {
-                // Preserve local completions: Android does not write [x] back to the cloud "Tasks"
-                // notebook, so stale [ ] lines in the notebook must never reopen tasks already done.
+                // A stale unchecked line must never reopen a completed task.
                 val mergedCompleted = existing.completed || candidate.completed
                 val updated = existing.copy(
                     text = candidate.text,

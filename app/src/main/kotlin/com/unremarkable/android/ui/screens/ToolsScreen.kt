@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -30,6 +31,7 @@ fun ToolsScreen(
     openTaskCount: Int,
     availableUpdateVersion: String? = null,
     onQuickCapture: () -> Unit,
+    onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenMeetingRecorder: () -> Unit,
     onOpenConverter: () -> Unit,
@@ -38,6 +40,11 @@ fun ToolsScreen(
     onCheckForUpdate: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onPairAccount: () -> Unit,
+    companionShowHighlights: Boolean = false,
+    companionShowAsk: Boolean = false,
+    companionStatusSummary: String? = null,
+    onOpenHighlights: () -> Unit = {},
+    onOpenAsk: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Scaffold(
@@ -145,6 +152,49 @@ fun ToolsScreen(
                 }
             }
 
+            // Companion Features (only shown when companion provides matching capabilities)
+            if (companionShowHighlights || companionShowAsk) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = companionStatusSummary ?: "Companion",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column {
+                            if (companionShowHighlights) {
+                                ToolRowItem(
+                                    icon = Icons.Default.FormatQuote,
+                                    title = "Highlights",
+                                    subtitle = "Browse highlights across your entire library",
+                                    onClick = onOpenHighlights
+                                )
+                            }
+                            if (companionShowHighlights && companionShowAsk) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                                    modifier = Modifier.padding(start = 64.dp)
+                                )
+                            }
+                            if (companionShowAsk) {
+                                ToolRowItem(
+                                    icon = Icons.Default.AutoAwesome,
+                                    title = "Ask Library",
+                                    subtitle = "Ask questions and jump straight to cited pages",
+                                    onClick = onOpenAsk
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Capture & Create
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
@@ -161,9 +211,19 @@ fun ToolsScreen(
                 ) {
                     Column {
                         ToolRowItem(
+                            icon = Icons.AutoMirrored.Filled.NoteAdd,
+                            title = "New Typed Notebook",
+                            subtitle = "Create a native notebook or import a Markdown (.md) file",
+                            onClick = onNewTypedNotebook
+                        )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                            modifier = Modifier.padding(start = 64.dp)
+                        )
+                        ToolRowItem(
                             icon = Icons.Default.EditNote,
                             title = "Quick Capture",
-                            subtitle = "Add a task or instant note synced to your tablet",
+                            subtitle = "Add a task or append a timestamped note to Quick Notes",
                             onClick = onQuickCapture
                         )
                         HorizontalDivider(

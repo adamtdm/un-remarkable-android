@@ -1,10 +1,15 @@
 package com.unremarkable.android.render
 
+import com.unremarkable.android.epub.EpubBook
+import com.unremarkable.core.converter.ConverterConfig
 import com.unremarkable.core.model.DocumentItem
 import com.unremarkable.core.model.PageRef
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -83,5 +88,59 @@ class AndroidDocumentOptimizerTest {
         assertEquals(0, DocumentExporter.resolvePdfPageIndex(annotatedWithInsertedNote, 0))
         assertEquals(-1, DocumentExporter.resolvePdfPageIndex(annotatedWithInsertedNote, 1))
         assertEquals(1, DocumentExporter.resolvePdfPageIndex(annotatedWithInsertedNote, 2))
+    }
+
+    @Test
+    fun `image-based EPUB extracts spine images in order and rejects text-only EPUBs`() {
+        val comicEpub = File.createTempFile("fixed_comic_", ".epub")
+        val textEpub = File.createTempFile("text_only_", ".epub")
+        val outPdf = File.createTempFile("out_", ".pdf")
+        try {
+            ZipOutputStream(comicEpub.outputStream()).use { zos ->
+                fun put(name: String, data: ByteArray) {
+                    zos.putNextEntry(ZipEntry(name)); zos.write(data); zos.closeEntry()
+                }
+                put("META-INF/container.xml", """<container><rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>""".toByteArray())
+                put("OEBPS/book.opf", """
+                    <package>
+                      <manifest>
+                        <item id="p1" href="pages/p1.xhtml" media-type="application/xhtml+xml"/>
+                        <item id="p2" href="pages/p2.xhtml" media-type="application/xhtml+xml"/>
+                        <item id="i1" href="img/02.jpg" media-type="image/jpeg"/>
+                        <item id="i2" href="img/01.jpg" media-type="image/jpeg"/>
+                      </manifest>
+                      <spine><itemref idref="p1"/><itemref idref="p2"/></spine>
+                    </package>
+                """.trimIndent().toByteArray())
+                put("OEBPS/pages/p1.xhtml", """<html><body><svg><image xlink:href="../img/02.jpg"/></svg></body></html>""".toByteArray())
+                put("OEBPS/pages/p2.xhtml", """<html><body><img src="../img/01.jpg"/></body></html>""".toByteArray())
+                put("OEBPS/img/02.jpg", byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
+                put("OEBPS/img/01.jpg", byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
+            }
+
+            ZipFile(comicEpub).use { zip ->
+                assertEquals(listOf("OEBPS/img/02.jpg", "OEBPS/img/01.jpg"), EpubBook.imagePages(zip))
+            }
+
+            ZipOutputStream(textEpub.outputStream()).use { zos ->
+                fun put(name: String, s: String) {
+                    zos.putNextEntry(ZipEntry(name)); zos.write(s.toByteArray()); zos.closeEntry()
+                }
+                put("META-INF/container.xml", """<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>""")
+                put("content.opf", """<package><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>""")
+                put("c1.xhtml", "<html><body><p>Just text, no images.</p></body></html>")
+            }
+
+            val ex = assertThrows(IllegalArgumentException::class.java) {
+                runBlocking {
+                    AndroidDocumentOptimizer.optimizeFileToFile(textEpub, "novel.epub", ConverterConfig(), outPdf)
+                }
+            }
+            assertTrue(ex.message.orEmpty().contains("image-based EPUB", ignoreCase = true))
+        } finally {
+            comicEpub.delete()
+            textEpub.delete()
+            outPdf.delete()
+        }
     }
 }

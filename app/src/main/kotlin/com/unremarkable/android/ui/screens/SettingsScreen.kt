@@ -1,4 +1,5 @@
 package com.unremarkable.android.ui.screens
+import kotlinx.coroutines.launch
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -22,7 +23,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.unremarkable.android.companion.CompanionConnectionState
+import com.unremarkable.android.companion.CompanionTestResult
+import com.unremarkable.android.companion.CompanionUiState
 import com.unremarkable.android.storage.AccentColorPreset
 import com.unremarkable.android.storage.AppSettings
 import com.unremarkable.android.storage.PageTurnMode
@@ -54,6 +60,13 @@ fun SettingsScreen(
     onDefaultReadingModeChange: (String) -> Unit = {},
     tasksNotebookSyncEnabled: Boolean = appSettings.tasksNotebookSyncEnabled,
     onTasksNotebookSyncChange: (Boolean) -> Unit = {},
+    backgroundSyncEnabled: Boolean = appSettings.backgroundSyncEnabled,
+    onBackgroundSyncChange: (Boolean) -> Unit = {},
+    companionState: CompanionUiState = CompanionUiState(),
+    initialCompanionToken: String = "",
+    onSaveCompanionConfig: (url: String, token: String) -> Unit = { _, _ -> },
+    onClearCompanionConfig: () -> Unit = {},
+    onTestCompanionConnection: (suspend (url: String, token: String) -> CompanionTestResult)? = null,
     installedVersionName: String = "1.2.0",
     availableUpdate: RemoteReleaseInfo? = null,
     isCheckingUpdate: Boolean = false,
@@ -78,9 +91,16 @@ fun SettingsScreen(
     var currentCustomAccentHex by remember { mutableStateOf(normalizeAccentHex(appSettings.customAccentHex)) }
     var currentProfile by remember { mutableStateOf(appSettings.defaultDeviceProfile) }
     var autoSync by remember { mutableStateOf(appSettings.autoSyncOnStart) }
+    var bgSync by remember(backgroundSyncEnabled) { mutableStateOf(backgroundSyncEnabled) }
     var currentPageTurnMode by remember { mutableStateOf(appSettings.pageTurnMode) }
     var currentReadingMode by remember(defaultReadingMode) { mutableStateOf(defaultReadingMode) }
     var currentTasksSyncEnabled by remember(tasksNotebookSyncEnabled) { mutableStateOf(tasksNotebookSyncEnabled) }
+    var companionUrlInput by remember(companionState.url) { mutableStateOf(companionState.url) }
+    var companionTokenInput by remember(initialCompanionToken) { mutableStateOf(initialCompanionToken) }
+    var showCompanionToken by remember { mutableStateOf(false) }
+    var isTestingCompanion by remember { mutableStateOf(false) }
+    var companionTestResult by remember { mutableStateOf<CompanionTestResult?>(null) }
+    val coroutineScope = rememberCoroutineScope()
 
     BackHandler(onBack = onBack)
 
@@ -151,6 +171,168 @@ fun SettingsScreen(
                             ) {
                                 Text("Pair Now")
                             }
+                        }
+                    }
+                }
+            }
+
+            // 1b. Companion Server Section
+            Text("Companion Server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val activeStatus = when (val tested = companionTestResult) {
+                        is CompanionTestResult.Success -> tested.status
+                        is CompanionTestResult.Failure -> tested.status ?: companionState.status
+                        null -> companionState.status
+                    }
+                    val statusHeadline = when {
+                        companionTestResult is CompanionTestResult.Success -> "Connected"
+                        companionTestResult is CompanionTestResult.Failure ->
+                            (companionTestResult as CompanionTestResult.Failure).message
+                        !companionState.isConfigured -> "Not connected"
+                        companionState.connectionState is CompanionConnectionState.Connected -> "Connected"
+                        companionState.connectionState is CompanionConnectionState.Unreachable ->
+                            companionState.unreachableBanner ?: "Companion unreachable"
+                        else -> "Not connected"
+                    }
+                    val isErrorHeadline = companionTestResult is CompanionTestResult.Failure ||
+                        companionState.connectionState is CompanionConnectionState.Unreachable
+                    val isSuccessHeadline = companionTestResult is CompanionTestResult.Success ||
+                        (companionTestResult == null && companionState.isConnected)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = statusHeadline,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = when {
+                                isSuccessHeadline -> MaterialTheme.colorScheme.primary
+                                isErrorHeadline -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                        if (activeStatus != null && (isSuccessHeadline || companionState.isConfigured)) {
+                            val appLabel = activeStatus.app.ifBlank { "companion" }
+                            val versionPart = activeStatus.version.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()
+                            val engineLabel = if (activeStatus.engine) "Engine: On" else "Engine: Off"
+                            Text(
+                                text = "$appLabel$versionPart • $engineLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (activeStatus.capabilities.isNotEmpty()) {
+                                Text(
+                                    text = "Capabilities: ${activeStatus.capabilities.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Connect to an Un-remarkable container or Mac server for full-text search, synced tasks, highlights, and Ask.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = companionUrlInput,
+                        onValueChange = {
+                            companionUrlInput = it
+                            companionTestResult = null
+                        },
+                        label = { Text("Companion URL") },
+                        placeholder = { Text("http://192.168.1.20:8099") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = companionTokenInput,
+                        onValueChange = {
+                            companionTokenInput = it
+                            companionTestResult = null
+                        },
+                        label = { Text("API Token (optional)") },
+                        placeholder = { Text("Bearer token if auth is enabled") },
+                        singleLine = true,
+                        visualTransformation = if (showCompanionToken) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showCompanionToken = !showCompanionToken }) {
+                                Icon(
+                                    imageVector = if (showCompanionToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showCompanionToken) "Hide token" else "Show token"
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val tester = onTestCompanionConnection ?: return@OutlinedButton
+                                if (!isTestingCompanion) {
+                                    coroutineScope.launch {
+                                        isTestingCompanion = true
+                                        companionTestResult = tester(companionUrlInput, companionTokenInput)
+                                        isTestingCompanion = false
+                                    }
+                                }
+                            },
+                            enabled = !isTestingCompanion && companionUrlInput.isNotBlank() && onTestCompanionConnection != null,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isTestingCompanion) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text("Test connection")
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                companionTestResult = null
+                                onSaveCompanionConfig(companionUrlInput, companionTokenInput)
+                            },
+                            enabled = !isTestingCompanion,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save")
+                        }
+                    }
+
+                    if (companionState.isConfigured) {
+                        TextButton(
+                            onClick = {
+                                companionUrlInput = ""
+                                companionTokenInput = ""
+                                companionTestResult = null
+                                onClearCompanionConfig()
+                            },
+                            modifier = Modifier.align(Alignment.End)
+                        ) {
+                            Text("Disconnect companion", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -556,6 +738,32 @@ fun SettingsScreen(
                             onCheckedChange = {
                                 autoSync = it
                                 appSettings.autoSyncOnStart = it
+                            }
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Background sync", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Periodically syncs cloud library and companion cache every 30 minutes",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = bgSync,
+                            onCheckedChange = { enabled ->
+                                bgSync = enabled
+                                appSettings.backgroundSyncEnabled = enabled
+                                onBackgroundSyncChange(enabled)
                             }
                         )
                     }
