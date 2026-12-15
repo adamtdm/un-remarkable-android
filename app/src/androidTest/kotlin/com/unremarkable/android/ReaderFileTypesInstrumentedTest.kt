@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -29,6 +30,8 @@ import com.unremarkable.core.cloud.FileBlobStore
 import com.unremarkable.core.model.DocumentItem
 import com.unremarkable.core.model.PageRef
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -343,8 +346,16 @@ class ReaderFileTypesInstrumentedTest {
         }
     }
 
+    private fun waitForChapter(chapter: Int, of: Int, timeoutMs: Long = 10_000L) {
+        val label = "Chapter $chapter of $of"
+        composeRule.waitUntil(timeoutMillis = timeoutMs) {
+            composeRule.onAllNodesWithText(label, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText(label, substring = true).assertIsDisplayed()
+    }
+
     @Test
-    fun epubBook_extractsAndTurnsThroughAllPagesAndBack() {
+    fun epubBook_opensReflowableAndStepsThroughChaptersAndBack() {
         val epubBytes = buildEpubBytes(chapters = 6)
         val epubHash = FileBlobStore.sha256(epubBytes)
         blobStore.putBlob(epubHash, epubBytes)
@@ -354,12 +365,13 @@ class ReaderFileTypesInstrumentedTest {
             id = docId,
             visibleName = "Test Book EPUB",
             fileType = "epub",
-            pageCount = 1, // Deliberately stubbed to verify extracted EPUB pageCount overrides it
+            pageCount = 60, // Tablet pagination; chapter moves are reported back as page positions
             hash = epubHash,
             subfiles = mapOf("$docId.epub" to epubHash),
             pages = emptyList(),
             localOnly = true
         )
+        val reportedPages = mutableListOf<Int>()
 
         composeRule.setContent {
             UnremarkableTheme(darkTheme = false) {
@@ -368,32 +380,33 @@ class ReaderFileTypesInstrumentedTest {
                     blobStore = blobStore,
                     appSettings = appSettings,
                     onBack = {},
+                    onPageChanged = { id, page -> if (id == docId) reportedPages += page },
                     modifier = Modifier.testTag("reader_root")
                 )
             }
         }
 
-        waitForPage(1)
+        // EPUBs open in the reflowable reader at chapter 1, with Previous disabled.
+        waitForChapter(1, of = 6)
+        composeRule.onNodeWithText("Test Book EPUB").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Previous chapter").assertIsNotEnabled()
 
-        // Advance 4 consecutive pages (1 -> 2 -> 3 -> 4 -> 5)
+        // Forward four chapters (1 -> 5), then back three (5 -> 2).
         for (expected in 2..5) {
-            swipeForward()
-            waitForPage(expected)
+            composeRule.onNodeWithContentDescription("Next chapter").performClick()
+            waitForChapter(expected, of = 6)
         }
-
-        // Retreat 3 consecutive pages (5 -> 4 -> 3 -> 2)
         for (expected in listOf(4, 3, 2)) {
-            swipeBackward()
-            waitForPage(expected)
+            composeRule.onNodeWithContentDescription("Previous chapter").performClick()
+            waitForChapter(expected, of = 6)
         }
 
-        // Open HUD via center tap and verify Page 2 indicator is shown
-        tapCenter()
-        composeRule.waitUntil(5_000L) {
-            composeRule.onAllNodesWithText("Page 2 of ", substring = true)
-                .fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithText("Page 2 of ", substring = true).assertIsDisplayed()
+        // Position is saved for the next open (0-based chapter index)...
+        assertEquals(1, appSettings.getEpubChapter(docId))
+        // ...and each move is reported as a tablet page, rising then falling.
+        assertEquals(7, reportedPages.size)
+        assertTrue("forward: $reportedPages", reportedPages.take(4).zipWithNext().all { (a, b) -> b > a })
+        assertTrue("back: $reportedPages", reportedPages.drop(3).zipWithNext().all { (a, b) -> b < a })
     }
 
     @Test
