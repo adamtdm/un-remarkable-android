@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
+import android.webkit.WebView
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
@@ -390,6 +391,11 @@ class ReaderFileTypesInstrumentedTest {
         waitForChapter(1, of = 6)
         composeRule.onNodeWithText("Test Book EPUB").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Previous chapter").assertIsNotEnabled()
+        // Without a system WebView (e.g. the stock API 26 emulator image) the reader explains why
+        // instead of crashing, and chapter navigation still works.
+        if (WebView.getCurrentWebViewPackage() == null) {
+            composeRule.onNodeWithText("needs Android System WebView", substring = true).assertIsDisplayed()
+        }
 
         // Forward four chapters (1 -> 5), then back three (5 -> 2).
         for (expected in 2..5) {

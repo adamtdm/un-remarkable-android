@@ -1,6 +1,9 @@
 package com.unremarkable.android.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.util.Log
+import android.view.View
 import android.graphics.Color as AndroidColor
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -424,7 +427,6 @@ internal fun EpubReaderView(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun OfflineSanitizedWebView(
     html: String,
@@ -435,89 +437,119 @@ private fun OfflineSanitizedWebView(
 ) {
     var lastLoadedHtml by remember { mutableStateOf<String?>(null) }
     var pendingRestoreFraction by remember(html) { mutableFloatStateOf(initialScrollFraction) }
+    // A missing, disabled or mid-update Android System WebView makes WebView(ctx) throw.
+    var webViewUnavailable by remember { mutableStateOf(false) }
     val bgColorInt = if (darkBackground) AndroidColor.parseColor("#18181B") else AndroidColor.parseColor("#FBFAF7")
 
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            WebView(ctx).apply {
-                setBackgroundColor(bgColorInt)
-                settings.apply {
-                    javaScriptEnabled = false
-                    domStorageEnabled = false
-                    databaseEnabled = false
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    @Suppress("DEPRECATION")
-                    allowFileAccessFromFileURLs = false
-                    @Suppress("DEPRECATION")
-                    allowUniversalAccessFromFileURLs = false
-                    blockNetworkLoads = true
-                    blockNetworkImage = true
-                    loadsImagesAutomatically = true
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    cacheMode = WebSettings.LOAD_NO_CACHE
-                    setGeolocationEnabled(false)
-                    builtInZoomControls = false
-                    displayZoomControls = false
+    if (webViewUnavailable) {
+        Box(modifier.padding(32.dp), contentAlignment = Alignment.Center) {
+            Text(
+                "This book needs Android System WebView, which isn't available on this device right now. " +
+                    "Install or update it from the Play Store, then reopen the book.",
+                color = if (darkBackground) Color.White else Color.Black
+            )
+        }
+    } else {
+        AndroidView<View>(
+            modifier = modifier,
+            factory = { ctx ->
+                try {
+                    createSanitizedWebView(ctx, bgColorInt, { pendingRestoreFraction }, { pendingRestoreFraction = it }, onScrollFractionChanged)
+                } catch (e: RuntimeException) {
+                    Log.w("EpubReaderView", "WebView unavailable", e)
+                    webViewUnavailable = true
+                    View(ctx)
                 }
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        // Block all navigation (external, javascript:, file:, intent:)
-                        return true
-                    }
+            },
+            update = { view ->
+                val webView = view as? WebView ?: return@AndroidView
+                webView.setBackgroundColor(bgColorInt)
+                if (lastLoadedHtml != html) {
+                    lastLoadedHtml = html
+                    webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                }
+            },
+            onRelease = { view ->
+                val webView = view as? WebView ?: return@AndroidView
+                webView.setOnScrollChangeListener(null)
+                webView.webViewClient = WebViewClient()
+                webView.stopLoading()
+                webView.destroy()
+            }
+        )
+    }
+}
 
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): WebResourceResponse {
-                        // All chapter content & raster images are inlined; reject every network/subresource load
-                        return WebResourceResponse(
-                            "text/plain",
-                            "utf-8",
-                            403,
-                            "Blocked",
-                            emptyMap(),
-                            ByteArrayInputStream(ByteArray(0))
-                        )
-                    }
+@SuppressLint("SetJavaScriptEnabled")
+private fun createSanitizedWebView(
+    ctx: Context,
+    bgColorInt: Int,
+    pendingRestoreFraction: () -> Float,
+    clearPendingRestore: (Float) -> Unit,
+    onScrollFractionChanged: (Float) -> Unit
+): WebView =
+    WebView(ctx).apply {
+        setBackgroundColor(bgColorInt)
+        settings.apply {
+            javaScriptEnabled = false
+            domStorageEnabled = false
+            databaseEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            blockNetworkLoads = true
+            blockNetworkImage = true
+            loadsImagesAutomatically = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            setGeolocationEnabled(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+        }
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                // Block all navigation (external, javascript:, file:, intent:)
+                return true
+            }
 
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        val frac = pendingRestoreFraction
-                        if (view != null && frac > 0.01f) {
-                            view.post {
-                                val maxScroll = ((view.contentHeight * view.resources.displayMetrics.density).toInt() - view.height).coerceAtLeast(0)
-                                if (maxScroll > 0) {
-                                    view.scrollTo(0, (maxScroll * frac).toInt().coerceIn(0, maxScroll))
-                                }
-                            }
-                            pendingRestoreFraction = 0f
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse {
+                // All chapter content & raster images are inlined; reject every network/subresource load
+                return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    403,
+                    "Blocked",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0))
+                )
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                val frac = pendingRestoreFraction()
+                if (view != null && frac > 0.01f) {
+                    view.post {
+                        val maxScroll = ((view.contentHeight * view.resources.displayMetrics.density).toInt() - view.height).coerceAtLeast(0)
+                        if (maxScroll > 0) {
+                            view.scrollTo(0, (maxScroll * frac).toInt().coerceIn(0, maxScroll))
                         }
                     }
-                }
-                setOnScrollChangeListener { v, _, scrollY, _, _ ->
-                    val wv = v as WebView
-                    // Older WebViews fire scroll events while detaching; never write state mid-teardown.
-                    if (!wv.isAttachedToWindow) return@setOnScrollChangeListener
-                    val maxScroll = ((wv.contentHeight * wv.resources.displayMetrics.density).toInt() - wv.height).coerceAtLeast(0)
-                    if (maxScroll > 0) {
-                        onScrollFractionChanged((scrollY.toFloat() / maxScroll.toFloat()).coerceIn(0f, 1f))
-                    }
+                    clearPendingRestore(0f)
                 }
             }
-        },
-        update = { webView ->
-            webView.setBackgroundColor(bgColorInt)
-            if (lastLoadedHtml != html) {
-                lastLoadedHtml = html
-                webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-            }
-        },
-        onRelease = { webView ->
-            webView.setOnScrollChangeListener(null)
-            webView.webViewClient = WebViewClient()
-            webView.stopLoading()
-            webView.destroy()
         }
-    )
-}
+        setOnScrollChangeListener { v, _, scrollY, _, _ ->
+            val wv = v as WebView
+            // Older WebViews fire scroll events while detaching; never write state mid-teardown.
+            if (!wv.isAttachedToWindow) return@setOnScrollChangeListener
+            val maxScroll = ((wv.contentHeight * wv.resources.displayMetrics.density).toInt() - wv.height).coerceAtLeast(0)
+            if (maxScroll > 0) {
+                onScrollFractionChanged((scrollY.toFloat() / maxScroll.toFloat()).coerceIn(0f, 1f))
+            }
+        }
+    }
