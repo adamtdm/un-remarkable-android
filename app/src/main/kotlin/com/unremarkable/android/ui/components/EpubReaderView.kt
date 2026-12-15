@@ -497,6 +497,8 @@ private fun OfflineSanitizedWebView(
                 }
                 setOnScrollChangeListener { v, _, scrollY, _, _ ->
                     val wv = v as WebView
+                    // Older WebViews fire scroll events while detaching; never write state mid-teardown.
+                    if (!wv.isAttachedToWindow) return@setOnScrollChangeListener
                     val maxScroll = ((wv.contentHeight * wv.resources.displayMetrics.density).toInt() - wv.height).coerceAtLeast(0)
                     if (maxScroll > 0) {
                         onScrollFractionChanged((scrollY.toFloat() / maxScroll.toFloat()).coerceIn(0f, 1f))
@@ -510,6 +512,12 @@ private fun OfflineSanitizedWebView(
                 lastLoadedHtml = html
                 webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
             }
+        },
+        onRelease = { webView ->
+            webView.setOnScrollChangeListener(null)
+            webView.webViewClient = WebViewClient()
+            webView.stopLoading()
+            webView.destroy()
         }
     )
 }
