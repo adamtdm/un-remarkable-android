@@ -19,7 +19,8 @@ jobs:
       - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: 21 }
       - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew testDebugUnitTest
+      # Core modules are plain JVM (task "test"); the app is Android ("testDebugUnitTest").
+      - run: ./gradlew :core:model:test :core:render:test :core:cloud:test :core:converter:test testDebugUnitTest
 
   instrumented:
     runs-on: ubuntu-latest
