@@ -51,7 +51,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           # On failure, keep the device log: crashes during teardown don't show their cause in the test report.
-          script: adb logcat -c && ./gradlew connectedDebugAndroidTest || (adb logcat -d > logcat.txt; exit 1)
+          script: ./gradlew connectedDebugAndroidTest || (adb logcat -d > logcat.txt; exit 1)
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
