@@ -394,7 +394,11 @@ class ReaderFileTypesInstrumentedTest {
         // Without a system WebView (e.g. the stock API 26 emulator image) the reader explains why
         // instead of crashing, and chapter navigation still works.
         if (WebView.getCurrentWebViewPackage() == null) {
-            composeRule.onNodeWithText("needs Android System WebView", substring = true).assertIsDisplayed()
+            val notice = "needs Android System WebView"
+            composeRule.waitUntil(10_000L) {
+                composeRule.onAllNodesWithText(notice, substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText(notice, substring = true).assertIsDisplayed()
         }
 
         // Forward four chapters (1 -> 5), then back three (5 -> 2).
