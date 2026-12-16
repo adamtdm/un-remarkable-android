@@ -518,8 +518,11 @@ private fun createSanitizedWebView(
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?
-            ): WebResourceResponse {
-                // All chapter content & raster images are inlined; reject every network/subresource load
+            ): WebResourceResponse? {
+                // The chapter and its images are inlined as data: URLs, which carry their own bytes.
+                // Newer WebViews route even the main data: page through here, so let data: pass and
+                // reject everything else (network, file, content).
+                if (request?.url?.scheme.equals("data", ignoreCase = true)) return null
                 return WebResourceResponse(
                     "text/plain",
                     "utf-8",
