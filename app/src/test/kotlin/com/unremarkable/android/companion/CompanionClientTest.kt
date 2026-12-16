@@ -455,14 +455,21 @@ class CompanionClientTest {
     }
 
     @Test
-    fun `convertOfficeToPdf uploads with push=false, polls the job and downloads the PDF`() = runTest {
+    fun `convertOnCompanion uploads with device, quality, and push=false, polls the job and downloads the PDF`() = runTest {
         val pdf = "%PDF-1.7 fake".toByteArray()
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok": true, "job_id": "job-1"}"""))
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"job_id": "job-1", "status": "processing"}"""))
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"job_id": "job-1", "status": "done", "error": ""}"""))
         server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(pdf)))
 
-        val out = newClient(token = "secret").convertOfficeToPdf("Minutes.docx", "docx-bytes".toByteArray())
+        val out = newClient(token = "secret").convertOnCompanion(
+            fileName = "Novel.epub",
+            bytes = "epub-bytes".toByteArray(),
+            device = "rm2",
+            qualityStop = 4,
+            splitSpreads = true,
+            mangaMode = false
+        )
         assertTrue(out.contentEquals(pdf))
 
         val upload = server.takeRequest()
@@ -470,7 +477,11 @@ class CompanionClientTest {
         assertEquals("/api/converter/upload", upload.path)
         assertEquals("Bearer secret", upload.getHeader("Authorization"))
         val form = upload.body.readUtf8()
-        assertTrue(form.contains("filename=\"Minutes.docx\""))
+        assertTrue(form.contains("filename=\"Novel.epub\""))
+        assertTrue(form.contains("name=\"device\"") && form.contains("rm2"))
+        assertTrue(form.contains("name=\"quality_stop\"") && form.contains("4"))
+        assertTrue(form.contains("name=\"split_spreads\"") && form.contains("true"))
+        assertTrue(form.contains("name=\"manga_mode\"") && form.contains("false"))
         assertTrue(form.contains("name=\"push\"") && form.contains("false"))
         assertEquals("/api/converter/jobs/job-1", server.takeRequest().path)
         assertEquals("/api/converter/jobs/job-1", server.takeRequest().path)
@@ -478,10 +489,10 @@ class CompanionClientTest {
     }
 
     @Test
-    fun `convertOfficeToPdf surfaces the companion's conversion error`() = runTest {
+    fun `convertOnCompanion surfaces the companion's conversion error`() = runTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok": true, "job_id": "job-2"}"""))
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status": "error", "error": "LibreOffice couldn't convert this .pptx file"}"""))
-        val e = assertThrows<CompanionException.HttpError> { newClient().convertOfficeToPdf("Deck.pptx", ByteArray(3)) }
+        val e = assertThrows<CompanionException.HttpError> { newClient().convertOnCompanion("Deck.pptx", ByteArray(3)) }
         assertEquals("LibreOffice couldn't convert this .pptx file", e.userMessage)
     }
 }

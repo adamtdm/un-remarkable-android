@@ -110,7 +110,7 @@ object WebPagePdfConverter {
                 (fetched.bytes.size >= 4 && String(fetched.bytes, 0, 4) == "%PDF")
             ) {
                 onProgress("Saving linked PDF...")
-                val pageCount = countPdfPages(context, fetched.bytes)
+                val pageCount = PdfDocumentRenderer.countPages(context.cacheDir, fetched.bytes)
                 val title = preferredTitle?.takeIf { it.isNotBlank() } ?: WebPageParser.fallbackTitleFromUrl(fetched.finalUrl)
                 return WebPdfResult(
                     pdfBytes = fetched.bytes,
@@ -369,7 +369,7 @@ object WebPagePdfConverter {
                 val pageCount = withContext(Dispatchers.IO) {
                     try {
                         destFile.writeBytes(fetched.bytes)
-                        countPdfPages(destFile)
+                        PdfDocumentRenderer.countPages(destFile)
                     } finally {
                         destFile.delete()
                     }
@@ -384,26 +384,6 @@ object WebPagePdfConverter {
             } else null
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun countPdfPages(destFile: File): Int {
-        return try {
-            PdfDocumentRenderer.open(destFile)?.use { it.pageCount.coerceAtLeast(1) } ?: 1
-        } catch (_: Exception) {
-            1
-        }
-    }
-
-    private suspend fun countPdfPages(context: Context, pdfBytes: ByteArray): Int = withContext(Dispatchers.IO) {
-        val tmp = File(context.cacheDir, "web_clip_count_${System.currentTimeMillis()}.pdf")
-        try {
-            tmp.writeBytes(pdfBytes)
-            countPdfPages(tmp)
-        } catch (_: Exception) {
-            1
-        } finally {
-            tmp.delete()
         }
     }
 

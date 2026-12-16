@@ -146,6 +146,7 @@ fun ColumnRulesWorkspace(
     onOpenWebClipper: () -> Unit,
     onOpenMeetingRecorder: () -> Unit,
     onOpenConverter: () -> Unit,
+    onOpenBulkImport: () -> Unit = {},
     onOptimizeDocument: (DocumentItem) -> Unit,
     onOpenSettings: () -> Unit,
     onCheckForUpdate: () -> Unit,
@@ -503,6 +504,7 @@ fun ColumnRulesWorkspace(
                                 onOpenWebClipper = onOpenWebClipper,
                                 onOpenMeetingRecorder = onOpenMeetingRecorder,
                                 onOpenConverter = onOpenConverter,
+                                onOpenBulkImport = onOpenBulkImport,
                                 onOpenSettings = onOpenSettings
                             )
                         }
@@ -646,6 +648,7 @@ fun ColumnRulesWorkspace(
                                 onOpenWebClipper = onOpenWebClipper,
                                 onOpenMeetingRecorder = onOpenMeetingRecorder,
                                 onOpenConverter = onOpenConverter,
+                                onOpenBulkImport = onOpenBulkImport,
                                 onOpenSettings = onOpenSettings
                             )
                         }
@@ -689,6 +692,9 @@ fun ColumnRulesWorkspace(
                 }
                 CrRuledRow(palette, "optimize pdf / cbz / image", "→") {
                     showNewMenu = false; onOpenConverter()
+                }
+                CrRuledRow(palette, "bulk import files", "→") {
+                    showNewMenu = false; onOpenBulkImport()
                 }
             }
         }
@@ -1867,6 +1873,7 @@ private fun ColumnRulesTabletPane(
     onOpenWebClipper: () -> Unit,
     onOpenMeetingRecorder: () -> Unit,
     onOpenConverter: () -> Unit,
+    onOpenBulkImport: () -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     val dateStr = remember(nowMs) { SimpleDateFormat("HH:mm · EEE MMM d", Locale.US).format(Date(nowMs)).lowercase(Locale.US) }
@@ -1931,6 +1938,7 @@ private fun ColumnRulesTabletPane(
                 CrRuledRow(palette, "save web page", "→", onClick = onOpenWebClipper)
                 CrRuledRow(palette, "record meeting", "→", onClick = onOpenMeetingRecorder)
                 CrRuledRow(palette, "optimize file", "→", onClick = onOpenConverter)
+                CrRuledRow(palette, "bulk import files", "→", onClick = onOpenBulkImport)
                 CrRuledRow(palette, "settings", "→", onClick = onOpenSettings)
             }
 

@@ -35,6 +35,7 @@ fun ToolsScreen(
     onOpenWebClipper: () -> Unit = {},
     onOpenMeetingRecorder: () -> Unit,
     onOpenConverter: () -> Unit,
+    onOpenBulkImport: () -> Unit = {},
     onScanNotebooksForTasks: () -> Unit,
     onSyncNow: () -> Unit,
     onCheckForUpdate: () -> Unit = {},
@@ -255,6 +256,16 @@ fun ToolsScreen(
                             title = "Optimize PDF, CBZ or Image",
                             subtitle = "Resize & split spreads for Paper Pro, RM2 or RM1",
                             onClick = onOpenConverter
+                        )
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                            modifier = Modifier.padding(start = 64.dp)
+                        )
+                        ToolRowItem(
+                            icon = Icons.Default.LibraryAdd,
+                            title = "Bulk Import Files",
+                            subtitle = "Import multiple PDFs, EPUBs, Office files or images",
+                            onClick = onOpenBulkImport
                         )
                     }
                 }

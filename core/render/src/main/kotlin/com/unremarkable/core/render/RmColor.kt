@@ -22,8 +22,6 @@ enum class PenColor(val value: Int) {
 }
 
 data class Rgba(val r: Int, val g: Int, val b: Int, val a: Float = 1.0f) {
-    fun toCssRgba(): String = "rgba($r, $g, $b, ${String.format(java.util.Locale.US, "%.3f", a)})"
-    fun toHex(): String = String.format("#%02x%02x%02x", r, g, b)
     fun toArgbInt(overrideAlpha: Float = a): Int =
         (((overrideAlpha.coerceIn(0f, 1f)) * 255f).toInt() shl 24) or
             ((r and 0xFF) shl 16) or

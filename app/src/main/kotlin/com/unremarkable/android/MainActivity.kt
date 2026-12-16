@@ -43,9 +43,12 @@ import com.unremarkable.android.companion.CompanionConnectionState
 import com.unremarkable.android.companion.CompanionManager
 import com.unremarkable.android.companion.TaskOpResult
 import com.unremarkable.android.companion.TasksNotebookFallback
+import com.unremarkable.android.epub.EpubBook
 import com.unremarkable.android.render.AndroidDocumentOptimizer
 import com.unremarkable.android.render.CoverThumbnailCache
 import com.unremarkable.android.render.DocumentExporter
+import com.unremarkable.android.render.DocumentImportRules
+import com.unremarkable.android.render.ImportFileKind
 import com.unremarkable.android.render.OfficeFormats
 import com.unremarkable.android.render.PdfDocumentRenderer
 import com.unremarkable.android.storage.AndroidTokenStorage
@@ -84,17 +87,19 @@ import com.unremarkable.core.cloud.FileBlobStore
 import com.unremarkable.core.cloud.RMCloudClient
 import com.unremarkable.core.cloud.SyncEngine
 import com.unremarkable.core.cloud.SyncResult
+import com.unremarkable.core.converter.ConverterConfig
 import com.unremarkable.core.model.DocumentItem
 import com.unremarkable.core.model.PageRef
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipFile
 
 class MainActivity : ComponentActivity() {
 
@@ -532,19 +537,34 @@ class MainActivity : ComponentActivity() {
                 var converterUri by remember { mutableStateOf<Uri?>(null) }
                 var converterSourceFile by remember { mutableStateOf<File?>(null) }
                 var pendingShareUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+                var converterBatchMode by remember { mutableStateOf(false) }
+                var isReflowableEpub by remember { mutableStateOf(false) }
                 var isConverting by remember { mutableStateOf(false) }
                 var conversionProgress by remember { mutableStateOf("") }
 
+                LaunchedEffect(showConverterSheet, converterUri, converterSourceFile, converterFileName, converterBatchMode, pendingShareUris) {
+                    isReflowableEpub = false
+                    if (!showConverterSheet) return@LaunchedEffect
+                    val isSingleFile = !converterBatchMode || pendingShareUris.isEmpty()
+                    if (isSingleFile && converterFileName.endsWith(".epub", ignoreCase = true)) {
+                        isReflowableEpub = withContext(Dispatchers.IO) {
+                            isReflowableEpubSource(converterSourceFile, converterUri)
+                        }
+                    }
+                }
+
                 fun advancePendingShareQueue() {
                     val remaining = pendingShareUris
-                    if (remaining.isNotEmpty()) {
+                    if (!converterBatchMode && remaining.isNotEmpty()) {
                         val nextUri = remaining.first()
                         pendingShareUris = remaining.drop(1)
                         converterSourceFile = null
                         converterUri = nextUri
-                        converterFileName = queryFileName(nextUri) ?: "Shared Document.pdf"
+                        converterFileName = resolveUriDisplayName(nextUri, "Shared Document")
                         showConverterSheet = true
                     } else {
+                        pendingShareUris = emptyList()
+                        converterBatchMode = false
                         converterUri = null
                         converterSourceFile = null
                         showConverterSheet = false
@@ -556,9 +576,23 @@ class MainActivity : ComponentActivity() {
                 ) { uri ->
                     if (uri != null) {
                         pendingShareUris = emptyList()
+                        converterBatchMode = false
                         converterSourceFile = null
                         converterUri = uri
-                        converterFileName = queryFileName(uri) ?: "Selected Document.pdf"
+                        converterFileName = resolveUriDisplayName(uri, "Selected Document")
+                        showConverterSheet = true
+                    }
+                }
+
+                val bulkDocumentPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenMultipleDocuments()
+                ) { uris ->
+                    if (uris.isNotEmpty()) {
+                        converterSourceFile = null
+                        converterUri = uris.first()
+                        pendingShareUris = uris.drop(1)
+                        converterBatchMode = true
+                        converterFileName = resolveUriDisplayName(uris.first(), "Selected Document")
                         showConverterSheet = true
                     }
                 }
@@ -706,8 +740,9 @@ class MainActivity : ComponentActivity() {
                                 }
                             } else {
                                 converterSourceFile = null
+                                converterBatchMode = false
                                 converterUri = firstUri
-                                converterFileName = firstName.ifBlank { "Shared Document.pdf" }
+                                converterFileName = resolveUriDisplayName(firstUri, "Shared Document")
                                 pendingShareUris = uris.drop(1)
                                 showConverterSheet = true
                                 if (uris.size > 1) {
@@ -860,6 +895,7 @@ class MainActivity : ComponentActivity() {
                                     ?.let { blobStore.getBlobFile(it) }
                                 val ext = payloadEntry?.key?.substringAfterLast('.', "pdf")?.lowercase() ?: "pdf"
                                 pendingShareUris = emptyList()
+                                converterBatchMode = false
                                 converterUri = null
                                 converterSourceFile = cachedPayload
                                 converterFileName = if (cachedPayload != null) "${doc.visibleName}.$ext" else ""
@@ -926,10 +962,14 @@ class MainActivity : ComponentActivity() {
                             }
                             val openConverterAction: () -> Unit = {
                                 pendingShareUris = emptyList()
+                                converterBatchMode = false
                                 converterUri = null
                                 converterSourceFile = null
                                 converterFileName = ""
                                 showConverterSheet = true
+                            }
+                            val openBulkImportAction: () -> Unit = {
+                                bulkDocumentPickerLauncher.launch(DocumentImportRules.supportedMimeTypes)
                             }
                             val checkUpdateAction: () -> Unit = {
                                 if (availableUpdate != null) {
@@ -1162,6 +1202,7 @@ class MainActivity : ComponentActivity() {
                                         onOpenMeetingRecorder = { showMeetingRecorder = true },
                                         onOptimizeCurrentPdf = { file, name ->
                                             pendingShareUris = emptyList()
+                                            converterBatchMode = false
                                             converterUri = null
                                             converterSourceFile = file
                                             converterFileName = name
@@ -1207,6 +1248,7 @@ class MainActivity : ComponentActivity() {
                                         onOpenWebClipper = openWebClipperAction,
                                         onOpenMeetingRecorder = { showMeetingRecorder = true },
                                         onOpenConverter = openConverterAction,
+                                        onOpenBulkImport = openBulkImportAction,
                                         onOptimizeDocument = optimizeDocAction,
                                         onOpenSettings = { showSettings = true },
                                         onCheckForUpdate = checkUpdateAction,
@@ -1250,6 +1292,7 @@ class MainActivity : ComponentActivity() {
                                 onNewTypedNotebook = openNewTypedNotebookAction,
                                 onOpenWebClipper = openWebClipperAction,
                                 onOpenConverter = openConverterAction,
+                                onOpenBulkImport = openBulkImportAction,
                                 onOptimizeDocument = optimizeDocAction,
                                 onExportFolder = exportFolderAction,
                                 availableUpdateVersion = availableUpdate?.versionName,
@@ -1258,6 +1301,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenMeetingRecorder = { showMeetingRecorder = true },
                                 onOptimizeCurrentPdf = { file, name ->
                                     pendingShareUris = emptyList()
+                                    converterBatchMode = false
                                     converterUri = null
                                     converterSourceFile = file
                                     converterFileName = name
@@ -1726,7 +1770,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         )
                                         webClipProgress = "Saving to library..."
-                                        val pdfHash = sha256Hex(result.pdfBytes)
+                                        val pdfHash = FileBlobStore.sha256(result.pdfBytes)
                                         withContext(Dispatchers.IO) {
                                             blobStore.putBlob(pdfHash, result.pdfBytes)
                                         }
@@ -1879,29 +1923,47 @@ class MainActivity : ComponentActivity() {
 
                     if (showConverterSheet) {
                         val hasSource = converterUri != null || converterSourceFile != null
-                        val displayConverterFileName = if (pendingShareUris.isNotEmpty() && converterFileName.isNotBlank()) {
-                            "$converterFileName (+${pendingShareUris.size} queued)"
-                        } else {
-                            converterFileName
+                        val batchUris = if (converterBatchMode) listOfNotNull(converterUri) + pendingShareUris else emptyList()
+                        val batchNames = remember(converterBatchMode, converterUri, pendingShareUris, converterFileName) {
+                            if (converterBatchMode) {
+                                batchUris.map { resolveUriDisplayName(it) }
+                            } else {
+                                listOfNotNull(converterFileName.takeIf { it.isNotBlank() })
+                            }
+                        }
+                        val batchMimes = remember(converterBatchMode, converterUri, pendingShareUris) {
+                            if (converterBatchMode) {
+                                batchUris.map { contentResolver.getType(it) }
+                            } else {
+                                listOf(converterUri?.let { contentResolver.getType(it) })
+                            }
+                        }
+                        val noConversionDisabledReason = DocumentImportRules.noConversionDisabledReason(batchNames, batchMimes)
+                        val canUseNoConversion = noConversionDisabledReason == null
+                        val displayConverterFileName = when {
+                            converterBatchMode -> batchNames.take(2).joinToString(", ") +
+                                if (batchNames.size > 2) " +${batchNames.size - 2} more" else ""
+                            pendingShareUris.isNotEmpty() && converterFileName.isNotBlank() ->
+                                "$converterFileName (+${pendingShareUris.size} queued)"
+                            else -> converterFileName
                         }
                         ConverterSheet(
                             fileName = displayConverterFileName,
                             hasInputSource = hasSource,
+                            isBulkImport = converterBatchMode,
+                            bulkFileCount = batchNames.size,
+                            canUseNoConversion = canUseNoConversion,
+                            noConversionDisabledReason = noConversionDisabledReason,
+                            defaultNoConversion = isReflowableEpub,
                             defaultProfile = appSettings.defaultDeviceProfile,
                             isConverting = isConverting,
                             progressMessage = conversionProgress,
                             onPickFile = {
-                                documentPickerLauncher.launch(
-                                    arrayOf(
-                                        "application/pdf",
-                                        "application/epub+zip",
-                                        "application/vnd.comicbook+zip",
-                                        "application/x-cbz",
-                                        "application/zip",
-                                        "image/*",
-                                        *OfficeFormats.mimeTypes
-                                    )
-                                )
+                                if (converterBatchMode) {
+                                    bulkDocumentPickerLauncher.launch(DocumentImportRules.supportedMimeTypes)
+                                } else {
+                                    documentPickerLauncher.launch(DocumentImportRules.supportedMimeTypes)
+                                }
                             },
                             onDismiss = {
                                 if (!isConverting) {
@@ -1911,100 +1973,114 @@ class MainActivity : ComponentActivity() {
                             onStartConversion = { config ->
                                 val srcFile = converterSourceFile
                                 val srcUri = converterUri
-                                if (srcFile == null && srcUri == null) return@ConverterSheet
-                                lifecycleScope.launch {
-                                    isConverting = true
-                                    conversionProgress = "Preparing document..."
-                                    val isOffice = OfficeFormats.isOffice(converterFileName)
-                                    try {
-                                        val result = if (isOffice) {
-                                            if (!companionManager.state.value.canConvertOffice) {
-                                                throw IllegalStateException(
-                                                    "Word, PowerPoint and Excel files are converted by your container or Mac. " +
-                                                        "Connect to one in Settings, then try again."
-                                                )
+                                if (converterBatchMode) {
+                                    val urisToImport = listOfNotNull(srcUri) + pendingShareUris
+                                    if (urisToImport.isEmpty()) return@ConverterSheet
+                                    lifecycleScope.launch {
+                                        isConverting = true
+                                        var importedCount = 0
+                                        val failures = mutableListOf<Pair<String, String>>()
+                                        val total = urisToImport.size
+                                        try {
+                                            for ((index, uri) in urisToImport.withIndex()) {
+                                                val itemName = resolveUriDisplayName(uri, "Document ${index + 1}")
+                                                val prefix = "File ${index + 1} of $total"
+                                                conversionProgress = "$prefix: $itemName..."
+                                                try {
+                                                    importDocumentSource(
+                                                        srcFile = null,
+                                                        srcUri = uri,
+                                                        fileName = itemName,
+                                                        config = config,
+                                                        parentFolderId = currentFolderId,
+                                                        onProgress = { msg ->
+                                                            lifecycleScope.launch(Dispatchers.Main) {
+                                                                if (isConverting) conversionProgress = "$prefix: $msg"
+                                                            }
+                                                        }
+                                                    )
+                                                    importedCount++
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (e: Exception) {
+                                                    failures += itemName to (e.message?.takeIf { it.isNotBlank() } ?: "Import failed")
+                                                }
                                             }
-                                            conversionProgress = "Converting on your companion..."
-                                            val input = withContext(Dispatchers.IO) {
-                                                srcFile?.readBytes()
-                                                    ?: contentResolver.openInputStream(srcUri!!)?.use { it.readBytes() }
-                                                    ?: throw IllegalStateException("Couldn't read $converterFileName")
+                                            if (importedCount > 0) {
+                                                cacheVersion++
+                                                documents = repository.getAllDocuments()
                                             }
-                                            val pdf = companionManager.convertOfficeToPdf(converterFileName, input).getOrThrow()
-                                            AndroidDocumentOptimizer.OptimizedResult(pdf, countPdfPages(pdf))
-                                        } else if (srcFile != null) {
-                                            AndroidDocumentOptimizer.optimizeFile(
-                                                inputFile = srcFile,
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                DocumentImportRules.formatBulkSummary(importedCount, failures),
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            pendingShareUris = emptyList()
+                                            converterBatchMode = false
+                                            converterUri = null
+                                            converterSourceFile = null
+                                            showConverterSheet = false
+                                            if (importedCount > 0) {
+                                                runSync(silentIfUnauthenticated = true)
+                                            }
+                                        } finally {
+                                            isConverting = false
+                                        }
+                                    }
+                                } else {
+                                    if (srcFile == null && srcUri == null) return@ConverterSheet
+                                    lifecycleScope.launch {
+                                        isConverting = true
+                                        conversionProgress = "Preparing document..."
+                                        val isOffice = OfficeFormats.isOffice(converterFileName)
+                                        try {
+                                            val (convertedDoc, wasConverted) = importDocumentSource(
+                                                srcFile = srcFile,
+                                                srcUri = srcUri,
                                                 fileName = converterFileName,
                                                 config = config,
-                                                onProgress = { p ->
-                                                    val msg = p.message
+                                                parentFolderId = currentFolderId,
+                                                onProgress = { msg ->
                                                     lifecycleScope.launch(Dispatchers.Main) {
                                                         if (isConverting) conversionProgress = msg
                                                     }
                                                 }
                                             )
-                                        } else {
-                                            AndroidDocumentOptimizer.optimizeUri(
-                                                context = this@MainActivity,
-                                                uri = srcUri!!,
-                                                fileName = converterFileName,
-                                                config = config,
-                                                onProgress = { p ->
-                                                    val msg = p.message
-                                                    lifecycleScope.launch(Dispatchers.Main) {
-                                                        if (isConverting) conversionProgress = msg
-                                                    }
-                                                }
-                                            )
+                                            cacheVersion++
+                                            documents = repository.getAllDocuments()
+                                            if (pendingShareUris.isEmpty()) {
+                                                selectedDocument = convertedDoc
+                                            }
+                                            isConverting = false
+                                            val toastMsg = when {
+                                                !wasConverted -> "Imported ${convertedDoc.visibleName} (${convertedDoc.fileType.uppercase(java.util.Locale.US)})"
+                                                isOffice -> "Converted ${convertedDoc.visibleName} (${convertedDoc.pageCount} pages)"
+                                                else -> "Optimized ${convertedDoc.pageCount} pages for ${config.targetProfile.displayName}"
+                                            }
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                toastMsg,
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            advancePendingShareQueue()
+                                            if (pendingShareUris.isEmpty() && !showConverterSheet) {
+                                                runSync(silentIfUnauthenticated = true)
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            isConverting = false
+                                            val errMsg = if (e is AndroidDocumentOptimizer.ReflowableEpubException) {
+                                                e.message ?: AndroidDocumentOptimizer.REFLOWABLE_EPUB_MESSAGE
+                                            } else {
+                                                "${if (isOffice) "Conversion" else "Optimization"} failed: ${e.message}"
+                                            }
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                errMsg,
+                                                Toast.LENGTH_LONG
+                                            ).show()
                                         }
-                                        val pdfHash = sha256Hex(result.pdfBytes)
-                                        withContext(Dispatchers.IO) {
-                                            blobStore.putBlob(pdfHash, result.pdfBytes)
-                                        }
-                                        cacheVersion++
-                                        val baseName = converterFileName
-                                            .substringBeforeLast('.')
-                                            .ifBlank { "Document" }
-                                        val docId = UUID.randomUUID().toString()
-                                        val convertedDoc = DocumentItem(
-                                            id = docId,
-                                            visibleName = if (isOffice) baseName else "$baseName (${config.targetProfile.id.uppercase()})",
-                                            parent = currentFolderId,
-                                            isFolder = false,
-                                            fileType = "pdf",
-                                            pageCount = result.pageCount,
-                                            pages = (0 until result.pageCount).map { PageRef("page-$it", it) },
-                                            pinned = false,
-                                            lastModified = System.currentTimeMillis(),
-                                            hash = pdfHash,
-                                            subfiles = mapOf("$docId.pdf" to pdfHash),
-                                            tags = if (isOffice) listOf("Office") else listOf("Optimized", config.targetProfile.id),
-                                            localOnly = true
-                                        )
-                                        repository.upsertDocument(convertedDoc)
-                                        documents = repository.getAllDocuments()
-                                        if (pendingShareUris.isEmpty()) {
-                                            selectedDocument = convertedDoc
-                                        }
-                                        isConverting = false
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            if (isOffice) "Converted $baseName (${result.pageCount} pages)"
-                                            else "Optimized ${result.pageCount} pages for ${config.targetProfile.displayName}",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                        advancePendingShareQueue()
-                                        if (pendingShareUris.isEmpty() && !showConverterSheet) {
-                                            runSync(silentIfUnauthenticated = true)
-                                        }
-                                    } catch (e: Exception) {
-                                        isConverting = false
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "${if (isOffice) "Conversion" else "Optimization"} failed: ${e.message}",
-                                            Toast.LENGTH_LONG
-                                        ).show()
                                     }
                                 }
                             }
@@ -2056,14 +2132,169 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun countPdfPages(pdf: ByteArray): Int = withContext(Dispatchers.IO) {
-        val tmp = File.createTempFile("office_count_", ".pdf", cacheDir)
-        try {
-            tmp.writeBytes(pdf)
-            PdfDocumentRenderer.open(tmp)?.use { it.pageCount }?.coerceAtLeast(1) ?: 1
-        } finally {
-            tmp.delete()
+    private suspend fun importDocumentSource(
+        srcFile: File?,
+        srcUri: Uri?,
+        fileName: String,
+        config: ConverterConfig,
+        parentFolderId: String,
+        onProgress: (String) -> Unit
+    ): Pair<DocumentItem, Boolean> {
+        val mimeType = srcUri?.let { contentResolver.getType(it) }
+        val kind = DocumentImportRules.classify(fileName, mimeType)
+        val effectiveFileName = when {
+            kind == ImportFileKind.EPUB && !fileName.endsWith(".epub", ignoreCase = true) -> "$fileName.epub"
+            kind == ImportFileKind.PDF && !fileName.endsWith(".pdf", ignoreCase = true) -> "$fileName.pdf"
+            else -> fileName
         }
+
+        suspend fun readSourceBytes(): ByteArray = withContext(Dispatchers.IO) {
+            srcFile?.readBytes()
+                ?: contentResolver.openInputStream(srcUri!!)?.use { it.readBytes() }
+                ?: throw IllegalStateException("Couldn't read $fileName")
+        }
+
+        if (config.noConversion && (kind == ImportFileKind.PDF || kind == ImportFileKind.EPUB)) {
+            onProgress("Importing $fileName...")
+            val bytes = readSourceBytes()
+            if (bytes.isEmpty()) throw IllegalArgumentException("File is empty")
+            val hash = FileBlobStore.sha256(bytes)
+            withContext(Dispatchers.IO) {
+                blobStore.putBlob(hash, bytes)
+            }
+            val docId = UUID.randomUUID().toString()
+            val pageCount = if (kind == ImportFileKind.PDF) {
+                PdfDocumentRenderer.countPages(cacheDir, bytes)
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatching { EpubBook.open(blobStore.getBlobFile(hash)).chapters.size }.getOrDefault(0)
+                }
+            }
+            val doc = DocumentImportRules.buildImportedDocument(
+                docId = docId,
+                rawFileName = effectiveFileName,
+                parentId = parentFolderId,
+                fileType = if (kind == ImportFileKind.EPUB) "epub" else "pdf",
+                hash = hash,
+                sizeBytes = bytes.size.toLong(),
+                pageCount = pageCount,
+                config = config,
+                isOffice = false,
+                wasConverted = false
+            )
+            repository.upsertDocument(doc)
+            return doc to false
+        }
+
+        val isOffice = kind == ImportFileKind.OFFICE
+        val effectiveConfig = if (config.noConversion) config.copy(noConversion = false) else config
+        val result = if (isOffice) {
+            if (!companionManager.state.value.canConvertOffice) {
+                throw IllegalStateException(
+                    "Word, PowerPoint and Excel files are converted by your container or Mac. " +
+                        "Connect to one in Settings, then try again."
+                )
+            }
+            onProgress("Converting on your companion...")
+            val input = readSourceBytes()
+            val pdf = companionManager.convertOnCompanion(
+                fileName = effectiveFileName,
+                bytes = input,
+                device = effectiveConfig.targetProfile,
+                qualityStop = effectiveConfig.qualityStop,
+                splitSpreads = effectiveConfig.splitSpreads,
+                mangaMode = effectiveConfig.mangaOrder
+            ).getOrThrow()
+            AndroidDocumentOptimizer.OptimizedResult(pdf, PdfDocumentRenderer.countPages(cacheDir, pdf))
+        } else {
+            try {
+                if (srcFile != null) {
+                    AndroidDocumentOptimizer.optimizeFile(
+                        inputFile = srcFile,
+                        fileName = effectiveFileName,
+                        config = effectiveConfig,
+                        onProgress = { p -> onProgress(p.message) }
+                    )
+                } else {
+                    AndroidDocumentOptimizer.optimizeUri(
+                        context = this@MainActivity,
+                        uri = srcUri!!,
+                        fileName = effectiveFileName,
+                        config = effectiveConfig,
+                        onProgress = { p -> onProgress(p.message) }
+                    )
+                }
+            } catch (e: AndroidDocumentOptimizer.ReflowableEpubException) {
+                if (!companionManager.state.value.canConvertDocuments) {
+                    throw e
+                }
+                onProgress("Converting EPUB on your companion...")
+                val input = readSourceBytes()
+                val pdf = companionManager.convertOnCompanion(
+                    fileName = effectiveFileName,
+                    bytes = input,
+                    device = effectiveConfig.targetProfile,
+                    qualityStop = effectiveConfig.qualityStop,
+                    splitSpreads = effectiveConfig.splitSpreads,
+                    mangaMode = effectiveConfig.mangaOrder
+                ).getOrThrow()
+                AndroidDocumentOptimizer.OptimizedResult(pdf, PdfDocumentRenderer.countPages(cacheDir, pdf))
+            }
+        }
+
+        val pdfHash = FileBlobStore.sha256(result.pdfBytes)
+        withContext(Dispatchers.IO) {
+            blobStore.putBlob(pdfHash, result.pdfBytes)
+        }
+        val docId = UUID.randomUUID().toString()
+        val doc = DocumentImportRules.buildImportedDocument(
+            docId = docId,
+            rawFileName = effectiveFileName,
+            parentId = parentFolderId,
+            fileType = "pdf",
+            hash = pdfHash,
+            sizeBytes = result.pdfBytes.size.toLong(),
+            pageCount = result.pageCount,
+            config = effectiveConfig,
+            isOffice = isOffice,
+            wasConverted = true
+        )
+        repository.upsertDocument(doc)
+        return doc to true
+    }
+
+    private fun isReflowableEpubSource(srcFile: File?, srcUri: Uri?): Boolean {
+        if (srcFile != null) {
+            return runCatching {
+                ZipFile(srcFile).use { !EpubBook.isImageBased(it) }
+            }.getOrDefault(false)
+        }
+        if (srcUri != null) {
+            val tmp = File.createTempFile("epub_probe_", ".epub", cacheDir)
+            return try {
+                contentResolver.openInputStream(srcUri)?.use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                } ?: return false
+                ZipFile(tmp).use { !EpubBook.isImageBased(it) }
+            } catch (_: Exception) {
+                false
+            } finally {
+                tmp.delete()
+            }
+        }
+        return false
+    }
+
+    private fun resolveUriDisplayName(uri: Uri, fallbackBase: String = "Document"): String {
+        val queried = queryFileName(uri)?.takeIf { it.isNotBlank() }
+        if (queried != null) return queried
+        val mime = contentResolver.getType(uri)?.lowercase(java.util.Locale.US)
+        val ext = when {
+            mime == "application/epub+zip" -> "epub"
+            mime?.startsWith("image/") == true -> "jpg"
+            else -> "pdf"
+        }
+        return "$fallbackBase.$ext"
     }
 
     private fun queryFileName(uri: Uri): String? {
@@ -2083,9 +2314,4 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         onImmediateSyncAction?.invoke()
     }
-
-    private fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(bytes)
-            .joinToString("") { "%02x".format(it) }
 }

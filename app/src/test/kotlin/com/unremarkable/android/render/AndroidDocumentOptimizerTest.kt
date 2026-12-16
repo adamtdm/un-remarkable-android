@@ -12,6 +12,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AndroidDocumentOptimizerTest {
@@ -120,6 +121,7 @@ class AndroidDocumentOptimizerTest {
 
             ZipFile(comicEpub).use { zip ->
                 assertEquals(listOf("OEBPS/img/02.jpg", "OEBPS/img/01.jpg"), EpubBook.imagePages(zip))
+                assertTrue(EpubBook.isImageBased(zip))
             }
 
             ZipOutputStream(textEpub.outputStream()).use { zos ->
@@ -131,15 +133,70 @@ class AndroidDocumentOptimizerTest {
                 put("c1.xhtml", "<html><body><p>Just text, no images.</p></body></html>")
             }
 
-            val ex = assertThrows(IllegalArgumentException::class.java) {
+            ZipFile(textEpub).use { zip ->
+                assertFalse(EpubBook.isImageBased(zip))
+            }
+
+            val ex = assertThrows(AndroidDocumentOptimizer.ReflowableEpubException::class.java) {
                 runBlocking {
                     AndroidDocumentOptimizer.optimizeFileToFile(textEpub, "novel.epub", ConverterConfig(), outPdf)
                 }
             }
-            assertTrue(ex.message.orEmpty().contains("image-based EPUB", ignoreCase = true))
+            assertEquals(AndroidDocumentOptimizer.REFLOWABLE_EPUB_MESSAGE, ex.message)
         } finally {
             comicEpub.delete()
             textEpub.delete()
+            outPdf.delete()
+        }
+    }
+
+    @Test
+    fun `reflowable EPUB with cover and illustrations is not truncated to image-only pages`() {
+        val novelEpub = File.createTempFile("novel_with_cover_", ".epub")
+        val outPdf = File.createTempFile("out_novel_", ".pdf")
+        try {
+            ZipOutputStream(novelEpub.outputStream()).use { zos ->
+                fun put(name: String, bytes: ByteArray) {
+                    zos.putNextEntry(ZipEntry(name)); zos.write(bytes); zos.closeEntry()
+                }
+                fun putText(name: String, text: String) = put(name, text.toByteArray())
+                putText("META-INF/container.xml", """<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>""")
+                putText("OEBPS/content.opf", """
+                    <package>
+                      <manifest>
+                        <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+                        <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                        <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                        <item id="img" href="cover.jpg" media-type="image/jpeg"/>
+                      </manifest>
+                      <spine>
+                        <itemref idref="cover"/>
+                        <itemref idref="c1"/>
+                        <itemref idref="c2"/>
+                      </spine>
+                    </package>
+                """.trimIndent())
+                putText("OEBPS/cover.xhtml", """<html><body><img src="cover.jpg"/></body></html>""")
+                putText("OEBPS/ch1.xhtml", """<html><body><p>Chapter 1 text</p></body></html>""")
+                putText("OEBPS/ch2.xhtml", """<html><body><p>Chapter 2 text</p></body></html>""")
+                put("OEBPS/cover.jpg", byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
+            }
+
+            ZipFile(novelEpub).use { zip ->
+                // Cover image exists, yet 2 of 3 spine items are text-only -> reflowable
+                assertEquals(listOf("OEBPS/cover.jpg"), EpubBook.imagePages(zip))
+                assertFalse(EpubBook.isImageBased(zip))
+            }
+
+            outPdf.delete()
+            assertThrows(AndroidDocumentOptimizer.ReflowableEpubException::class.java) {
+                runBlocking {
+                    AndroidDocumentOptimizer.optimizeFileToFile(novelEpub, "novel.epub", ConverterConfig(), outPdf)
+                }
+            }
+            assertFalse(outPdf.exists(), "Reflowable EPUB must not produce a truncated PDF")
+        } finally {
+            novelEpub.delete()
             outPdf.delete()
         }
     }

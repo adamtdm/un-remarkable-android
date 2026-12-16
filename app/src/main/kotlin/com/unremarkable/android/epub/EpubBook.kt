@@ -74,12 +74,21 @@ internal class EpubBook private constructor(val file: File, val chapters: List<E
         }
 
         /** Match the Mac converter, using the first page image in each spine item. */
-        fun imagePages(zip: ZipFile): List<String> = zip.spine().mapNotNull { (path, _) ->
-            if (mime(path) != null) return@mapNotNull path
-            val page = EpubSanitizer.parse(zip.markup(path))
-            page.select("img[src]").asSequence().mapNotNull { EpubPathSafety.resolve(path, it.attr("src")) }
-                .firstOrNull { mime(it) != null && zip.getEntry(it) != null }
+        fun imagePages(zip: ZipFile): List<String> = imagePagesForSpine(zip, zip.spine())
+
+        /** True when at least 90% of spine items are page images (comics may add a text title or credits page). */
+        fun isImageBased(zip: ZipFile): Boolean {
+            val spine = zip.spine()
+            return spine.isNotEmpty() && imagePagesForSpine(zip, spine).size * 10 >= spine.size * 9
         }
+
+        private fun imagePagesForSpine(zip: ZipFile, spine: List<Pair<String, String?>>): List<String> =
+            spine.mapNotNull { (path, _) ->
+                if (mime(path) != null) return@mapNotNull path
+                val page = EpubSanitizer.parse(zip.markup(path))
+                page.select("img[src]").asSequence().mapNotNull { EpubPathSafety.resolve(path, it.attr("src")) }
+                    .firstOrNull { mime(it) != null && zip.getEntry(it) != null }
+            }
 
         // jsoup's XML tree parser never fetches DTDs or expands user-defined entities.
         private fun ZipFile.xml(path: String): Document = Jsoup.parse(markup(path), "", Parser.xmlParser())

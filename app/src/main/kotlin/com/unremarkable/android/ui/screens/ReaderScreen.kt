@@ -142,15 +142,6 @@ fun ReaderScreen(
         }
     }
 
-    DisposableEffect(document.id) {
-        onDispose {
-            val pageIdx = currentReadingPage - 1
-            if (pageIdx != currentDoc.lastOpenedPage) {
-                onPageChanged?.invoke(currentDoc.id, pageIdx)
-            }
-        }
-    }
-
     val isAppDark = MaterialTheme.colorScheme.background == BasaltBgPrimary
     val isComicTag = remember(document) {
         document.tags.any { it.equals("Comic", ignoreCase = true) || it.equals("Optimized", ignoreCase = true) } ||
@@ -292,6 +283,19 @@ fun ReaderScreen(
         mutableStateOf(appSettings?.getEpubPreferOriginalLayout(document.id) ?: true)
     }
     val useReflowableEpub = !epubHash.isNullOrBlank() && (pdfHash.isNullOrBlank() || !preferOriginalPdfLayout)
+
+    // The reflowable EPUB reader reports its own position; currentPage is never updated there,
+    // so reporting it on close would send the tablet back to page 1.
+    val epubReportsOwnPosition by rememberUpdatedState(useReflowableEpub)
+    DisposableEffect(document.id) {
+        onDispose {
+            if (epubReportsOwnPosition) return@onDispose
+            val pageIdx = currentReadingPage - 1
+            if (pageIdx != currentDoc.lastOpenedPage) {
+                onPageChanged?.invoke(currentDoc.id, pageIdx)
+            }
+        }
+    }
 
     var pdfRenderer by remember(document.id, pdfHash) { mutableStateOf<PdfDocumentRenderer?>(null) }
     var epubBook by remember(document.id, epubHash) { mutableStateOf<EpubBook?>(null) }

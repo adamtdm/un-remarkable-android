@@ -16,6 +16,7 @@ import com.unremarkable.core.cloud.CompanionSearchResult
 import com.unremarkable.core.cloud.CompanionStatus
 import com.unremarkable.core.cloud.SubmitMeetingRequest
 import com.unremarkable.core.cloud.SubmitMeetingResponse
+import com.unremarkable.core.model.DeviceProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +60,7 @@ data class CompanionUiState(
     val canUseAsk get() = isConnected && status?.hasCapability("ask") == true
     val canSubmitMeetings get() = isConnected && status?.hasCapability("meetings") == true
     val canConvertOffice get() = isConnected && status?.hasCapability("office") == true
+    val canConvertDocuments get() = isConnected && status?.hasCapability("converter") == true
 }
 
 /** One cache and one writer for the foreground UI and WorkManager. */
@@ -223,8 +225,23 @@ class CompanionManager(
     suspend fun submitMeeting(request: SubmitMeetingRequest): Result<SubmitMeetingResponse> =
         call { it.submitMeeting(request) }
 
-    suspend fun convertOfficeToPdf(fileName: String, bytes: ByteArray): Result<ByteArray> =
-        call { it.convertOfficeToPdf(fileName, bytes) }
+    suspend fun convertOnCompanion(
+        fileName: String,
+        bytes: ByteArray,
+        device: DeviceProfile = DeviceProfile.PAPER_PRO,
+        qualityStop: Int = 3,
+        splitSpreads: Boolean = false,
+        mangaMode: Boolean = false
+    ): Result<ByteArray> = call {
+        it.convertOnCompanion(
+            fileName = fileName,
+            bytes = bytes,
+            device = device.converterKey,
+            qualityStop = qualityStop,
+            splitSpreads = splitSpreads,
+            mangaMode = mangaMode
+        )
+    }
 
     suspend fun listMeetings(): Result<List<CompanionMeetingListItem>> =
         call { it.listMeetings() }

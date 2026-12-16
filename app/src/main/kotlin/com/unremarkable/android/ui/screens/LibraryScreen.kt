@@ -125,6 +125,7 @@ fun LibraryScreen(
     onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
+    onOpenBulkImport: () -> Unit = {},
     onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
     onExportFolder: ((DocumentItem) -> Unit)? = null,
     onOpenSettings: () -> Unit = {},
@@ -1501,7 +1502,7 @@ fun LibraryScreen(
 
                 ListItem(
                     headlineContent = { Text("Optimize for reMarkable", fontWeight = FontWeight.Medium) },
-                    supportingContent = { Text("Convert PDF, CBZ or image to Paper Pro / RM2") },
+                    supportingContent = { Text("Convert PDF, EPUB, CBZ, Office or image") },
                     leadingContent = {
                         Icon(Icons.Default.FlashOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     },
@@ -1510,6 +1511,20 @@ fun LibraryScreen(
                         .clickable {
                             showCreateMenu = false
                             onOpenConverter()
+                        }
+                )
+
+                ListItem(
+                    headlineContent = { Text("Bulk import files", fontWeight = FontWeight.Medium) },
+                    supportingContent = { Text("Import multiple PDFs, EPUBs, Office files or images") },
+                    leadingContent = {
+                        Icon(Icons.Default.LibraryAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            showCreateMenu = false
+                            onOpenBulkImport()
                         }
                 )
             }

@@ -100,6 +100,7 @@ fun AdaptiveScaffold(
     onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
+    onOpenBulkImport: () -> Unit = {},
     onOptimizeDocument: ((DocumentItem) -> Unit)? = null,
     onExportFolder: ((DocumentItem) -> Unit)? = null,
     availableUpdateVersion: String? = null,
@@ -324,6 +325,7 @@ fun AdaptiveScaffold(
                         onQuickCapture = onQuickCapture,
                         onOpenWebClipper = onOpenWebClipper,
                         onOpenConverter = onOpenConverter,
+                        onOpenBulkImport = onOpenBulkImport,
                         onSyncNow = onSyncNow,
                         onOpenSettings = onOpenSettings,
                         onEnterFullscreen = { isReaderFullscreen = true },
@@ -457,6 +459,7 @@ fun AdaptiveScaffold(
                                 onNewTypedNotebook = onNewTypedNotebook,
                                 onOpenWebClipper = onOpenWebClipper,
                                 onOpenConverter = onOpenConverter,
+                                onOpenBulkImport = onOpenBulkImport,
                                 onOptimizeDocument = onOptimizeDocument,
                                 onExportFolder = onExportFolder,
                                 onOpenSettings = onOpenSettings,
@@ -642,6 +645,7 @@ fun AdaptiveScaffold(
                                         onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenConverter = onOpenConverter,
+                                        onOpenBulkImport = onOpenBulkImport,
                                         onOptimizeDocument = onOptimizeDocument,
                                 onExportFolder = onExportFolder,
                                         onOpenSettings = onOpenSettings,
@@ -714,6 +718,7 @@ fun AdaptiveScaffold(
                                         onNewTypedNotebook = onNewTypedNotebook,
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenConverter = onOpenConverter,
+                                        onOpenBulkImport = onOpenBulkImport,
                                         onOptimizeDocument = onOptimizeDocument,
                                 onExportFolder = onExportFolder,
                                         onOpenSettings = onOpenSettings,
@@ -741,6 +746,7 @@ fun AdaptiveScaffold(
                                         onOpenWebClipper = onOpenWebClipper,
                                         onOpenMeetingRecorder = onOpenMeetingRecorder,
                                         onOpenConverter = onOpenConverter,
+                                        onOpenBulkImport = onOpenBulkImport,
                                         onScanNotebooksForTasks = {
                                             onScanNotebooksForTasks()
                                             activePhoneTab = PhoneTab.TASKS
@@ -832,6 +838,7 @@ private fun FoldableSideMenu(
     onNewTypedNotebook: () -> Unit = {},
     onOpenWebClipper: () -> Unit = {},
     onOpenConverter: () -> Unit,
+    onOpenBulkImport: () -> Unit = {},
     onSyncNow: () -> Unit,
     onOpenSettings: () -> Unit,
     onEnterFullscreen: () -> Unit,
@@ -1023,6 +1030,14 @@ private fun FoldableSideMenu(
                 selected = false,
                 expandAlpha = expandAlpha,
                 onClick = onOpenConverter
+            )
+
+            SideMenuItem(
+                icon = Icons.Default.LibraryAdd,
+                label = "Bulk Import",
+                selected = false,
+                expandAlpha = expandAlpha,
+                onClick = onOpenBulkImport
             )
 
             // 5. Contextual Sibling File Switcher when reading a document with expanded menu

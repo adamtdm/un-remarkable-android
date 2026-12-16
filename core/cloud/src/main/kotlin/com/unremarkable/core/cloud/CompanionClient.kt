@@ -2,6 +2,7 @@
 
 package com.unremarkable.core.cloud
 
+import com.unremarkable.core.model.DeviceProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -187,17 +188,25 @@ class CompanionClient(
     suspend fun getMeeting(meetingId: String): CompanionMeetingDetail = decode(request("meetings", meetingId))
 
     /**
-     * Word/PowerPoint/Excel/OpenDocument to PDF on the companion (capability "office").
-     * The companion keeps the PDF to itself (push=false); the caller delivers it.
+     * Converts Office documents (capability "office") or documents/EPUBs (capability "converter")
+     * to PDF on the companion. The companion keeps the PDF to itself (push=false); the caller delivers it.
      */
-    suspend fun convertOfficeToPdf(
+    suspend fun convertOnCompanion(
         fileName: String,
         bytes: ByteArray,
+        device: String = DeviceProfile.PAPER_PRO.converterKey,
+        qualityStop: Int = 3,
+        splitSpreads: Boolean = false,
+        mangaMode: Boolean = false,
         pollMs: Long = 1_500,
         timeoutMs: Long = 300_000
     ): ByteArray {
         val form = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("file", fileName, bytes.toRequestBody("application/octet-stream".toMediaType()))
+            .addFormDataPart("device", device)
+            .addFormDataPart("quality_stop", qualityStop.coerceIn(1, 5).toString())
+            .addFormDataPart("split_spreads", splitSpreads.toString())
+            .addFormDataPart("manga_mode", mangaMode.toString())
             .addFormDataPart("push", "false")
             .build()
         val start = decode<CompanionConvertStart>(

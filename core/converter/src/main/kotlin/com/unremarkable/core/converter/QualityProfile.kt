@@ -63,5 +63,6 @@ data class ConverterConfig(
     val targetProfile: DeviceProfile = DeviceProfile.PAPER_PRO,
     val qualityStop: Int = 3,
     val splitSpreads: Boolean = true,
-    val mangaOrder: Boolean = false
+    val mangaOrder: Boolean = false,
+    val noConversion: Boolean = false
 )

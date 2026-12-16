@@ -581,10 +581,6 @@ class TaskRepository(
         )
     }
 
-    fun getDeletedFingerprints(): Set<String> = synchronized(lock) {
-        deletedFingerprints.toSet()
-    }
-
     fun addQuickTask(
         text: String,
         sourceDocId: String? = null,

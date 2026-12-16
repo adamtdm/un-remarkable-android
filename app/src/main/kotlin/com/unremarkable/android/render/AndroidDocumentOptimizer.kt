@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
-import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import com.unremarkable.android.epub.EpubBook
 import com.unremarkable.android.epub.EpubBook.Companion.readBounded
@@ -19,19 +18,21 @@ import com.unremarkable.core.converter.QualityProfiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipFile
 
 /**
- * Native Android document/comic optimizer & Quick Capture PDF generator.
+ * Native Android document/comic optimizer.
  * Replaces desktop-only `java.awt.BufferedImage` with Android `Bitmap` + `PdfRenderer`.
  */
 object AndroidDocumentOptimizer {
+
+    const val REFLOWABLE_EPUB_MESSAGE =
+        "This EPUB is text, not page images. Choose 'No conversion' to send it as an EPUB (your reMarkable reflows it), or connect your companion to convert it to PDF."
+
+    class ReflowableEpubException(message: String = REFLOWABLE_EPUB_MESSAGE) : IllegalArgumentException(message)
 
     data class OptimizedResult(
         val pdfBytes: ByteArray,
@@ -75,28 +76,6 @@ object AndroidDocumentOptimizer {
             )
         } finally {
             outputPdf.delete()
-        }
-    }
-
-    suspend fun optimizeUriToFile(
-        context: Context,
-        uri: Uri,
-        fileName: String,
-        config: ConverterConfig,
-        outputPdfFile: File,
-        onProgress: (ConversionProgress) -> Unit = {}
-    ): Int = withContext(Dispatchers.Default) {
-        val tmpDir = File(context.cacheDir, "optimizer_tmp").apply { mkdirs() }
-        val ext = fileName.substringAfterLast('.', "cbz").lowercase(Locale.US)
-        val tempInput = File(tmpDir, "input_${System.currentTimeMillis()}.$ext")
-        try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tempInput).use { output -> input.copyTo(output) }
-            } ?: throw IllegalArgumentException("Unable to read selected file")
-
-            optimizeFileToFile(tempInput, fileName, config, outputPdfFile, onProgress)
-        } finally {
-            tempInput.delete()
         }
     }
 
@@ -150,12 +129,10 @@ object AndroidDocumentOptimizer {
             } else if (lower.endsWith(".epub")) {
                 // Image-based / fixed-layout EPUB in OPF spine order (matches Mac Converter.swift)
                 ZipFile(inputFile).use { zip ->
-                    val imagePaths = EpubBook.imagePages(zip)
-                    if (imagePaths.isEmpty()) {
-                        throw IllegalArgumentException(
-                            "No page images found (only image-based EPUBs can be converted)"
-                        )
+                    if (!EpubBook.isImageBased(zip)) {
+                        throw ReflowableEpubException()
                     }
+                    val imagePaths = EpubBook.imagePages(zip)
                     val total = imagePaths.size
                     for ((idx, path) in imagePaths.withIndex()) {
                         onProgress(ConversionProgress(idx + 1, total, "Optimizing page ${idx + 1} of $total..."))
@@ -349,76 +326,5 @@ object AndroidDocumentOptimizer {
             }
         }
         return a.length.compareTo(b.length)
-    }
-
-    /**
-     * Generates a clean 1-page note/task PDF for Quick Capture so captured items render and upload to Cloud.
-     */
-    fun generateQuickCapturePdf(text: String, isTask: Boolean, timestamp: Long = System.currentTimeMillis()): ByteArray {
-        val pageW = 1404
-        val pageH = 1872
-        val margin = 96f
-        val doc = PdfDocument()
-        try {
-            val page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, 1).create())
-            val canvas = page.canvas
-            canvas.drawColor(Color.WHITE)
-
-            val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#71717A")
-                textSize = 26f
-                isFakeBoldText = true
-            }
-            val dateStr = SimpleDateFormat("EEE, MMM d, yyyy • h:mm a", Locale.US).format(Date(timestamp))
-            canvas.drawText(if (isTask) "QUICK TASK • $dateStr" else "QUICK NOTE • $dateStr", margin, 110f, headerPaint)
-
-            val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#E4E4E7")
-                strokeWidth = 2f
-            }
-            canvas.drawLine(margin, 136f, pageW - margin, 136f, dividerPaint)
-
-            val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#18181B")
-                textSize = 36f
-            }
-
-            var y = 210f
-            val bodyText = if (isTask) "☐  ${text.trim()}" else text.trim()
-            val maxW = pageW - margin * 2
-            for (para in bodyText.lines()) {
-                val words = para.split(" ")
-                val line = StringBuilder()
-                for (w in words) {
-                    val cand = if (line.isEmpty()) w else "$line $w"
-                    if (bodyPaint.measureText(cand) <= maxW) {
-                        line.clear().append(cand)
-                    } else {
-                        canvas.drawText(line.toString(), margin, y, bodyPaint)
-                        y += 54f
-                        line.clear().append(w)
-                    }
-                }
-                if (line.isNotEmpty()) {
-                    canvas.drawText(line.toString(), margin, y, bodyPaint)
-                    y += 54f
-                }
-                y += 16f
-            }
-
-            // Ruled workspace below captured text for tablet stylus follow-up
-            y = (y + 60f).coerceAtLeast(420f)
-            while (y < pageH - 100f) {
-                canvas.drawLine(margin, y, pageW - margin, y, dividerPaint)
-                y += 58f
-            }
-
-            doc.finishPage(page)
-            val baos = ByteArrayOutputStream()
-            doc.writeTo(baos)
-            return baos.toByteArray()
-        } finally {
-            doc.close()
-        }
     }
 }

@@ -173,11 +173,6 @@ class RMCloudClient(
         return IndexParser.parseIndex(raw)
     }
 
-    suspend fun getDocIndex(docHash: String, docId: String): Pair<List<Entry>, String> {
-        val raw = getBlob(docHash, "$docId.docSchema")
-        return IndexParser.parseIndex(raw)
-    }
-
     suspend fun putBlob(
         blobHash: String,
         data: ByteArray,

@@ -5,7 +5,6 @@ import com.unremarkable.core.model.DocumentMetadata
 import com.unremarkable.core.model.PageRef
 import com.unremarkable.core.render.RmWriter
 import com.unremarkable.core.render.TypedParagraph
-import com.unremarkable.core.render.TypedTextMarkdown
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -92,28 +91,6 @@ object TypedNotebook {
         out.add(NotebookFile("$docId.content", buildContentJson(resolvedPageIds, totalSize, tags)))
         out.add(NotebookFile("$docId.metadata", buildMetadataJson(title, parentId, nowMs)))
         return out to resolvedPageIds
-    }
-
-    /**
-     * Convenience wrapper that converts Markdown (`---` = new page) into typed notebook files.
-     */
-    fun filesFromMarkdown(
-        docId: String,
-        title: String,
-        markdown: String,
-        parentId: String = "",
-        tags: List<ContentTag> = emptyList(),
-        nowMs: Long = System.currentTimeMillis()
-    ): Pair<List<NotebookFile>, List<String>> {
-        val pages = TypedTextMarkdown.pagesFromMarkdown(markdown)
-        return files(
-            docId = docId,
-            title = title,
-            parentId = parentId,
-            pages = pages,
-            tags = tags,
-            nowMs = nowMs
-        )
     }
 
     /**

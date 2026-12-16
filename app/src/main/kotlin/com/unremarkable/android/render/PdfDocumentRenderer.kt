@@ -127,5 +127,23 @@ class PdfDocumentRenderer private constructor(
                 null
             }
         }
+
+        fun countPages(file: File): Int = try {
+            open(file)?.use { it.pageCount.coerceAtLeast(1) } ?: 1
+        } catch (_: Exception) {
+            1
+        }
+
+        suspend fun countPages(cacheDir: File, pdfBytes: ByteArray): Int = withContext(Dispatchers.IO) {
+            val tmp = File.createTempFile("pdf_count_", ".pdf", cacheDir)
+            try {
+                tmp.writeBytes(pdfBytes)
+                countPages(tmp)
+            } catch (_: Exception) {
+                1
+            } finally {
+                tmp.delete()
+            }
+        }
     }
 }

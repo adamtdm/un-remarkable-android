@@ -5,6 +5,9 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.webkit.WebView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
@@ -373,17 +376,27 @@ class ReaderFileTypesInstrumentedTest {
             localOnly = true
         )
         val reportedPages = mutableListOf<Int>()
+        // Like MainActivity: reported positions update the open document, and closing removes the reader.
+        var currentDoc by mutableStateOf(doc)
+        var readerOpen by mutableStateOf(true)
 
         composeRule.setContent {
             UnremarkableTheme(darkTheme = false) {
-                ReaderScreen(
-                    document = doc,
-                    blobStore = blobStore,
-                    appSettings = appSettings,
-                    onBack = {},
-                    onPageChanged = { id, page -> if (id == docId) reportedPages += page },
-                    modifier = Modifier.testTag("reader_root")
-                )
+                if (readerOpen) {
+                    ReaderScreen(
+                        document = currentDoc,
+                        blobStore = blobStore,
+                        appSettings = appSettings,
+                        onBack = {},
+                        onPageChanged = { id, page ->
+                            if (id == docId) {
+                                reportedPages += page
+                                currentDoc = currentDoc.copy(lastOpenedPage = page)
+                            }
+                        },
+                        modifier = Modifier.testTag("reader_root")
+                    )
+                }
             }
         }
 
@@ -417,6 +430,11 @@ class ReaderFileTypesInstrumentedTest {
         assertEquals(7, reportedPages.size)
         assertTrue("forward: $reportedPages", reportedPages.take(4).zipWithNext().all { (a, b) -> b > a })
         assertTrue("back: $reportedPages", reportedPages.drop(3).zipWithNext().all { (a, b) -> b < a })
+
+        // Closing the book must not report page 0 and reset the tablet's position.
+        composeRule.runOnIdle { readerOpen = false }
+        composeRule.waitForIdle()
+        assertEquals("close: $reportedPages", 7, reportedPages.size)
     }
 
     @Test

@@ -532,6 +532,69 @@ class SyncEngineTest {
         assertEquals("", repository.getDocument("first")?.parent)
     }
 
+    @Test
+    fun `sync uploads localOnly EPUB with epub content-type and filename`(@TempDir tempDir: File) = runBlocking {
+        val blobStore = FileBlobStore(tempDir)
+        val repository = InMemorySyncRepository()
+        val epubBytes = "PK\u0003\u0004fake-epub".toByteArray()
+        val epubHash = FileBlobStore.sha256(epubBytes)
+        blobStore.putBlob(epubHash, epubBytes)
+
+        val localId = "local-epub-1"
+        repository.upsertDocument(
+            DocumentItem(
+                id = localId,
+                visibleName = "Dune",
+                parent = "books-folder",
+                fileType = "epub",
+                hash = epubHash,
+                subfiles = mapOf("$localId.epub" to epubHash),
+                localOnly = true
+            )
+        )
+
+        // 1. Upload response from /doc/v2/files
+        enqueue("""{"docID":"cloud-epub-1"}""")
+        // 2. Root info + root docSchema containing cloud-epub-1
+        val cloudMetadata = """{"visibleName":"Dune","type":"DocumentType","parent":"books-folder"}""".encodeToByteArray()
+        val cloudMetaHash = FileBlobStore.sha256(cloudMetadata)
+        val cloudContent = """{"fileType":"epub"}""".encodeToByteArray()
+        val cloudContentHash = FileBlobStore.sha256(cloudContent)
+        val (cloudDocSchema, cloudDocHash) = IndexParser.buildDocSchema(
+            listOf(
+                Entry(cloudMetaHash, Entry.FILE_TYPE, "cloud-epub-1.metadata", 0, cloudMetadata.size.toLong()),
+                Entry(cloudContentHash, Entry.FILE_TYPE, "cloud-epub-1.content", 0, cloudContent.size.toLong())
+            ),
+            "4",
+            "cloud-epub-1"
+        )
+        val rootSchema = IndexParser.formatIndex(
+            listOf(Entry(cloudDocHash, Entry.DOC_TYPE, "cloud-epub-1", 2, 100L))
+        )
+        enqueueRoot("root-after-epub", 12)
+        enqueue(rootSchema)
+        enqueue(String(cloudDocSchema))
+        enqueue(String(cloudMetadata))
+        enqueue(String(cloudContent))
+
+        val result = engine(blobStore, repository).sync()
+        assertTrue(result is SyncResult.Success)
+
+        val reqs = requests()
+        val uploadReq = reqs.single { it.method == "POST" && it.path == "/doc/v2/files" }
+        assertEquals("application/epub+zip", uploadReq.getHeader("Content-Type"))
+        val metaJson = String(java.util.Base64.getDecoder().decode(uploadReq.getHeader("rm-meta")))
+        assertTrue(metaJson.contains("Dune.epub"))
+        assertTrue(metaJson.contains("books-folder"))
+
+        // Local placeholder is replaced by the synced cloud EPUB
+        assertNull(repository.getDocument(localId))
+        val synced = repository.getDocument("cloud-epub-1")
+        assertNotNull(synced)
+        assertEquals("epub", synced?.fileType)
+        assertFalse(synced?.localOnly ?: true)
+    }
+
     private fun engine(blobStore: BlobStore, repository: InMemorySyncRepository): SyncEngine {
         val url = server.url("/").toString().removeSuffix("/")
         val storage = InMemoryTokenStorage(AuthTokens(deviceToken = "device", userToken = "user"))
